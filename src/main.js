@@ -9,13 +9,14 @@ const { etiquetar, porId } = require('./temas');
 
 const DIR = path.join(__dirname, '..', 'data');
 const ESTADO = path.join(DIR, 'state.json');
+const CMD = path.join(DIR, 'cmd.json');
 const DRY = process.env.DRY_RUN === '1';
 const TOKEN = process.env.TELEGRAM_TOKEN || '';
 const CHAT = String(process.env.TELEGRAM_CHAT_ID || '');
 const GEMINI = process.env.GEMINI_API_KEY || '';
 const MODELO = process.env.GEMINI_MODEL || 'gemini-2.0-flash';
 const DIAS = 7;           // memória curta: só 7 dias (o painel do PC guarda tudo)
-const MAX_ALERTAS = 12;   // por varredura, para não inundar o grupo
+const MAX_ALERTAS = 6;    // por varredura, para não inundar o grupo
 
 const agora = () => Date.now();
 const lerJson = (f, d) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return d; } };
@@ -36,6 +37,10 @@ function salvar(S) {
   fs.mkdirSync(DIR, { recursive: true });
   fs.writeFileSync(ESTADO, JSON.stringify(S));
 }
+
+let C = { offset: 0, vigiar: [] };
+function carregarCmd(S) { C = Object.assign({ offset: 0, vigiar: [] }, lerJson(CMD, {})); if (!C.offset && S.offset) C.offset = S.offset; if (!C.vigiar.length && S.vigiar && S.vigiar.length) C.vigiar = S.vigiar; }
+function salvarCmd() { if (DRY) return; fs.mkdirSync(DIR, { recursive: true }); fs.writeFileSync(CMD, JSON.stringify(C)); }
 
 // ---------------- Telegram ----------------
 async function tg(metodo, corpo) {
@@ -113,24 +118,31 @@ async function fotoDe(i) {
   if (i.img && !RUIM.test(i.img)) return i.img;
   try { const r = await U.baixar(i.url, { timeout: 8000 }); const m = U.metaImg(U.decodificar(r.buf, r.tipo)); return /^https?:/i.test(m) && !RUIM.test(m) ? m : ''; } catch { return ''; }
 }
+const dataBR = t => { const d = new Date(t - 3 * 36e5).toISOString(); return d.slice(8, 10) + '/' + d.slice(5, 7) + ' ' + d.slice(11, 16); };
+const quem = i => `<i>📅 ${dataBR(i.t)} · ${esc(i.fontes[0])}${i.n > 1 ? ' +' + (i.n - 1) + ' sites' : ''}</i>`;
 async function cartao(chat, i) {
-  const legenda = `${selo(i)}<b>${esc(i.titulo)}</b>\n${i.resumo ? esc(i.resumo.slice(0, 220)) + '\n' : ''}${i.ter.length ? '↳ ' + esc(i.ter.slice(0, 4).join(', ')) + '\n' : ''}${nomeTemas(i) ? '🏷 ' + esc(nomeTemas(i)) + '\n' : ''}🔗 <a href="${esc(i.url)}">${esc(i.fontes[0])}</a>${i.n > 1 ? ` +${i.n - 1} sites` : ''}`.slice(0, 1000);
+  if (!ehPt(i) && !i.tituloPt) await titulosPt([i]);
+  const tit = i.tituloPt || i.titulo;
+  const legenda = `${selo(i)}<b>${esc(tit)}</b>${i.tituloPt ? ' 🌐' : ''}\n${i.tituloPt ? '<i>' + esc(i.titulo.slice(0, 120)) + '</i>\n' : ''}${ehPt(i) && i.resumo ? esc(i.resumo.slice(0, 200)) + '\n' : ''}${i.ter.length ? '↳ ' + esc(i.ter.slice(0, 4).join(', ')) + '\n' : ''}${nomeTemas(i) ? '🏷 ' + esc(nomeTemas(i)) + '\n' : ''}${quem(i)}\n🔗 <a href="${esc(i.url)}">abrir a matéria</a>`.slice(0, 1000);
+  marcarEnviado(i);
   const foto = await fotoDe(i);
   if (foto) { const r = await tg('sendPhoto', { chat_id: chat, photo: foto, caption: legenda, parse_mode: 'HTML' }); if (r.ok) return; }
   await tg('sendMessage', { chat_id: chat, text: legenda, parse_mode: 'HTML', disable_web_page_preview: false });
 }
+function marcarEnviado(i) { i.alertado = true; C.enviados = C.enviados || []; if (!C.enviados.includes(i.id)) C.enviados.push(i.id); C.enviados = C.enviados.slice(-800); }
 
 async function alertas(S) {
   if (!CHAT) return;
-  const novos = S.itens.filter(i => !i.alertado && i.t > agora() - 864e5);
+  const jaEnv = new Set(C.enviados || []);
+  const novos = S.itens.filter(i => !i.alertado && !jaEnv.has(i.id) && i.t > agora() - 864e5);
   const sinais = novos.filter(i => i.vm).sort((a, b) => (b.forte + b.n) - (a.forte + a.n)).slice(0, 6);
   const resto = novos.filter(i => !i.vm).sort((a, b) => (b.n * 2 + (b.img ? 1 : 0)) - (a.n * 2 + (a.img ? 1 : 0))).slice(0, MAX_ALERTAS - sinais.length);
   const envio = [...sinais, ...resto];
-  if (envio.length) await enviar(CHAT, `🆕 <b>${novos.length} notícias novas</b> — destaques abaixo\n<i>Parecido não é confirmado — confira a fonte.</i>`);
+  if (envio.length) await tg('sendMessage', { chat_id: CHAT, parse_mode: 'HTML', text: `🆕 <b>${novos.length} notícias novas</b> — ${envio.length} destaques abaixo\n<i>Parecido não é confirmado — confira a fonte.</i>`, reply_markup: teclado() });
   for (const i of envio) { await cartao(CHAT, i); await espera(DRY ? 0 : 3500); }
   for (const i of novos) i.alertado = true;
   // palavras vigiadas: no máximo 1 aviso por hora por palavra
-  for (const p of S.vigiar) {
+  for (const p of C.vigiar) {
     const np = U.norm(p); if ((S.alertaPalavra[p] || 0) > agora() - 36e5) continue;
     const ach = S.itens.filter(i => i.t > (S.alertaPalavra[p] || agora() - 36e5) && (' ' + U.norm(i.titulo + ' ' + i.resumo) + ' ').includes(' ' + np)).slice(0, 5);
     if (!ach.length) continue;
@@ -169,38 +181,180 @@ async function resumoDoDia(S, forcar) {
   const fontes = lista.map(i => `${selo(i)}${link(i)}`).join('\n');
   await enviar(CHAT, `📰 <b>Resumo do dia — ${dia}</b>\n\n${esc(corpo)}\n\n<b>Provas (links originais):</b>\n${fontes}`);
   S.resumoDia = dia;
+  await enviarAudio(CHAT, corpo, '🎧 Resumo do dia');
 }
 
-// ---------------- comandos do Telegram ----------------
-async function comandos(S) {
-  const r = await tg('getUpdates', { offset: S.offset, timeout: 0, allowed_updates: ['message'] });
-  for (const u of r.result || []) {
-    S.offset = u.update_id + 1;
-    const m = u.message; if (!m || !m.text) continue;
-    if (CHAT && String(m.chat.id) !== CHAT) continue;      // só responde no SEU grupo
-    const [cmd0, ...resto] = m.text.trim().split(/\s+/); const cmd = cmd0.toLowerCase().replace(/@\w+$/, ''); const arg = resto.join(' ').trim();
-    const chat = m.chat.id;
-    if (cmd === '/hoje') { const l = topo(S, 10); await enviar(chat, l.length ? '🗞 <b>Hoje</b>\n\n' + l.map(i => `${selo(i)}${link(i)}`).join('\n') : 'Nada novo guardado ainda.'); }
-    else if (cmd === '/busca') {
-      if (!arg) { await enviar(chat, 'Use: /busca palavra'); continue; }
-      const q = U.tokens(arg); const ach = S.itens.filter(i => { const t = ' ' + U.norm(i.titulo + ' ' + i.resumo) + ' '; return q.every(w => t.includes(' ' + w)); }).sort((a, b) => b.t - a.t).slice(0, 10);
-      await enviar(chat, ach.length ? `🔎 <b>${esc(arg)}</b> (${ach.length})\n\n` + ach.map(i => `${selo(i)}${link(i)}`).join('\n') : `Nada encontrado para “${esc(arg)}” nos últimos ${DIAS} dias. (A busca completa fica no painel do PC.)`);
-    }
-    else if (cmd === '/vigiar') { if (arg && !S.vigiar.includes(arg)) S.vigiar.push(arg); await enviar(chat, `🔔 Vigiando: ${esc(S.vigiar.join(', ') || '—')}\n(avisa no máx. 1×/hora por palavra)`); }
-    else if (cmd === '/parar') { S.vigiar = S.vigiar.filter(p => U.norm(p) !== U.norm(arg)); await enviar(chat, `Vigiando: ${esc(S.vigiar.join(', ') || '—')}`); }
-    else if (cmd === '/lista') await enviar(chat, `🔔 Vigiando: ${esc(S.vigiar.join(', ') || 'nada ainda')}`);
-    else if (cmd === '/resumo') await resumoDoDia(S, true);
-    else if (cmd === '/status') await enviar(chat, `✅ ${S.itens.length} notícias guardadas (${DIAS} dias)\nÚltima varredura: ${S.ultimaVarredura ? new Date(S.ultimaVarredura).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : 'nunca'}\nFontes com falha seguida: ${Object.values(S.falhas).filter(v => v >= 3).length}\nIA: ${GEMINI ? 'ligada' : 'desligada (sem GEMINI_API_KEY)'}`);
-    else if (cmd === '/ajuda' || cmd === '/start') await enviar(chat, '<b>Comandos</b>\n/hoje — destaques\n/busca palavra — procura nos últimos 7 dias\n/vigiar palavra — avisa quando aparecer\n/parar palavra — para de vigiar\n/lista — palavras vigiadas\n/resumo — resumo do dia agora\n/status — situação\n\n<i>FATO, SINAL e HIPÓTESE sempre separados; parecido não é confirmado.</i>');
+// ---------------- tradução (grátis; Gemini se houver chave, senão Google gtx) ----------------
+const CACHE_TR = new Map();
+async function traduzirLote(lista) {
+  const out = lista.slice(); const pend = [];
+  lista.forEach((t, k) => { if (CACHE_TR.has(t)) out[k] = CACHE_TR.get(t); else pend.push(k); });
+  if (!pend.length) return out;
+  const junto = pend.map(k => lista[k].replace(/\n/g, ' ')).join('\n');
+  let res = null;
+  try {
+    if (GEMINI) { const r = await gemini('Traduza cada linha para português do Brasil, mantendo exatamente uma linha por linha, sem comentários:\n' + junto); res = r.split('\n'); }
+    else { const r = await fetch('https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=pt&dt=t&q=' + encodeURIComponent(junto)); const j = await r.json(); res = j[0].map(x => x[0]).join('').split('\n'); }
+  } catch (e) { console.error('tradução falhou:', e.message); }
+  if (!res || res.length !== pend.length) {   // plano B: MyMemory, linha a linha (limite pequeno)
+    res = [];
+    for (const k of pend.slice(0, 8)) { try { const r = await fetch('https://api.mymemory.translated.net/get?langpair=en|pt-BR&q=' + encodeURIComponent(lista[k].slice(0, 300))); const j = await r.json(); const t = j.responseData && j.responseData.translatedText; res.push(t && !/MYMEMORY|QUERY LENGTH/i.test(t) ? t : ''); } catch { res.push(''); } }
+    pend.slice(0, res.length).forEach((k, n) => { if (res[n]) { out[k] = res[n]; CACHE_TR.set(lista[k], res[n]); } });
+    return out;
   }
+  if (res && res.length === pend.length) pend.forEach((k, n) => { const t = res[n].trim(); if (t) { out[k] = t; CACHE_TR.set(lista[k], t); } });
+  return out;
+}
+const ehPt = i => !i.i || i.i === 'pt';
+async function titulosPt(itens) { const alvo = itens.filter(i => !ehPt(i)); if (alvo.length) { const tr = await traduzirLote(alvo.map(i => i.titulo)); alvo.forEach((i, k) => { i.tituloPt = tr[k]; }); } }
+
+// ---------------- áudio (edge-tts, grátis, voz neural pt-BR) ----------------
+const { spawnSync } = require('child_process');
+function tts(texto) {
+  const limpo = String(texto).replace(/<[^>]+>/g, ' ').replace(/https?:\/\/\S+/g, ' ').replace(/[*_`#]/g, '').replace(/\s+/g, ' ').trim().slice(0, 3500);
+  if (!limpo) return null;
+  const tmp = path.join(process.env.RUNNER_TEMP || require('os').tmpdir(), 'padroes_' + Date.now());
+  fs.writeFileSync(tmp + '.txt', limpo); const mp3 = tmp + '.mp3';
+  const py = process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+  const r = spawnSync(py, ['-m', 'edge_tts', '--voice', process.env.VOZ || 'pt-BR-AntonioNeural', '--file', tmp + '.txt', '--write-media', mp3], { timeout: 120000 });
+  return r.status === 0 && fs.existsSync(mp3) ? mp3 : (console.error('edge-tts falhou', String(r.stderr || '').slice(0, 200)), null);
+}
+async function enviarAudio(chat, texto, legenda) {
+  if (DRY || !TOKEN) { console.log('[DRY] audio', String(texto).slice(0, 80)); return; }
+  const mp3 = tts(texto); if (!mp3) { await enviar(chat, '🎧 Não consegui gerar o áudio agora.'); return; }
+  const f = new FormData(); f.append('chat_id', chat); f.append('caption', legenda || '🎧'); f.append('title', 'Padrões'); f.append('audio', new Blob([fs.readFileSync(mp3)], { type: 'audio/mpeg' }), 'padroes.mp3');
+  const r = await fetch(`https://api.telegram.org/bot${TOKEN}/sendAudio`, { method: 'POST', body: f }); const j = await r.json().catch(() => ({})); if (!j.ok) console.error('sendAudio', j.description);
+}
+
+// ---------------- botões ----------------
+const MENU = [
+  [{ text: '🆕 1h', callback_data: 'ult:1' }, { text: '3h', callback_data: 'ult:3' }, { text: '6h', callback_data: 'ult:6' }, { text: '24h', callback_data: 'ult:24' }],
+  [{ text: '🔴 Sinais', callback_data: 'sin' }, { text: '🔎 Buscar novas agora', callback_data: 'agora' }],
+  [{ text: '🎧 Áudio do resumo', callback_data: 'aud' }, { text: '🕵️ Investigar', callback_data: 'inv' }]
+];
+const teclado = extra => ({ inline_keyboard: [...(extra ? [extra] : []), ...MENU] });
+const pontuacao = i => (i.vm ? 3 : 0) + i.n * 2 + i.forte + (i.img ? 0.5 : 0);
+const hhmm = () => new Date(agora() - 3 * 36e5).toISOString().slice(11, 16) + ' (Brasília)';
+
+async function ultimas(chat, H, msgId) {
+  const l = S_.itens.filter(i => i.t > agora() - H * 36e5).sort((a, b) => pontuacao(b) - pontuacao(a));
+  const top = l.slice(0, 10); await titulosPt(top);
+  const txt = `🆕 <b>Últimas ${H}h</b> — ${l.length} notícias (${l.filter(i => i.vm).length} 🔴) · atualizado ${hhmm()}\n\n` +
+    (top.map(i => `${selo(i)}<a href="${esc(i.url)}">${esc(i.tituloPt || i.titulo)}</a>${i.tituloPt ? ' 🌐' : ''}\n    ${quem(i)}`).join('\n') || 'Nada novo nesse período.');
+  const kb = teclado([{ text: '🔄 Atualizar', callback_data: 'ult:' + H }]);
+  if (msgId && !DRY) { const r = await tg('editMessageText', { chat_id: chat, message_id: msgId, text: txt, parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: kb }); if (r.ok) return; }
+  await tg('sendMessage', { chat_id: chat, text: txt, parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: kb });
+}
+
+async function buscarAgora(chat) {
+  await enviar(chat, '🔎 Procurando matérias novas nas fontes… (uns 30 s)');
+  const fontes = lerJson(path.join(DIR, 'fontes.json'), []).sort(() => Math.random() - 0.5).slice(0, 220);
+  const novos = []; const fila = fontes.slice();
+  await Promise.all(Array.from({ length: 16 }, async () => { for (let f; (f = fila.pop());) { try { for (const it of (await lerFonte(f)).slice(0, 15)) { const n = ingerir(S_, f, it); if (n) novos.push(n); } } catch {} } }));
+  if (!novos.length) { await tg('sendMessage', { chat_id: chat, text: 'Nada novo nessas fontes agora.', reply_markup: teclado() }); return; }
+  const top = novos.sort((a, b) => pontuacao(b) - pontuacao(a)).slice(0, 6);
+  await tg('sendMessage', { chat_id: chat, text: `🔎 <b>${novos.length} matérias novas</b> acabaram de aparecer — as ${top.length} mais fortes:`, parse_mode: 'HTML', reply_markup: teclado() });
+  for (const i of top) { await cartao(chat, i); await espera(2500); }
+  for (const i of novos) i.alertado = true;
+}
+
+async function sinais(chat) {
+  const l = S_.itens.filter(i => i.vm && i.t > agora() - 864e5).sort((a, b) => pontuacao(b) - pontuacao(a)).slice(0, 8); await titulosPt(l);
+  await tg('sendMessage', { chat_id: chat, parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: teclado(), text: l.length ? '🔴 <b>Sinais das últimas 24 h</b>\n\n' + l.map(i => `<a href="${esc(i.url)}">${esc(i.tituloPt || i.titulo)}</a>${i.tituloPt ? ' 🌐' : ''}\n    ${quem(i)}${i.ter.length ? ' · ↳ ' + esc(i.ter.slice(0, 3).join(', ')) : ''}`).join('\n') : 'Nenhum sinal 🔴 nas últimas 24 h.' });
+}
+
+async function resumoAudio(chat) {
+  const top = topo(S_, 8); if (!top.length) { await enviar(chat, 'Sem notícias guardadas ainda.'); return; }
+  await titulosPt(top);
+  let texto = '';
+  if (GEMINI) { try { texto = await gemini('Escreva em português simples, para ser lido em voz alta (máx. 12 frases), um resumo do que está acontecendo, citando que parecido não é confirmado. Notícias:\n' + top.map(i => '- ' + (i.tituloPt || i.titulo)).join('\n')); } catch {} }
+  if (!texto) texto = 'Resumo das últimas horas. ' + top.map(i => (i.tituloPt || i.titulo)).join('. ') + '. Parecido não é confirmado; confira as fontes.';
+  await enviar(chat, '🎧 Gerando o áudio…'); await enviarAudio(chat, texto, '🎧 Resumo das últimas horas');
+}
+
+// ---------------- o investigador ----------------
+async function gnBusca(q, hl, gl, ceid) {
+  try { const r = await U.baixar(`https://news.google.com/rss/search?q=${encodeURIComponent(q)}&hl=${hl}&gl=${gl}&ceid=${ceid}`, { timeout: 12000 }); return U.parseFeed(U.decodificar(r.buf, r.tipo)).slice(0, 10).map(x => ({ titulo: x.titulo.replace(/\s+-\s+[^-]+$/, ''), url: x.link, data: x.data, fonte: x.fonteNome || (/\s-\s([^-]+)$/.exec(x.titulo) || [])[1] || 'Google News', i: hl.startsWith('pt') ? 'pt' : 'en' })); } catch { return []; }
+}
+async function investigar(chat, tema) {
+  await enviar(chat, `🕵️ Investigando <b>${esc(tema)}</b>… juntando as peças (uns 30 s)`);
+  const q = U.tokens(tema);
+  const local = S_.itens.filter(i => { const t = ' ' + U.norm(i.titulo + ' ' + i.resumo) + ' '; return q.length && q.every(w => t.includes(' ' + w)); }).map(i => ({ titulo: i.titulo, url: i.url, data: new Date(i.t).toISOString(), fonte: i.fontes.join(', '), n: i.n, i: i.i || 'pt' }));
+  const [pt, en] = await Promise.all([gnBusca(tema, 'pt-BR', 'BR', 'BR:pt-419'), gnBusca(tema, 'en-US', 'US', 'US:en')]);
+  const vistos = new Set(); const todos = [];
+  for (const x of [...local, ...pt, ...en]) { const k = U.norm(x.titulo).slice(0, 45); if (vistos.has(k)) continue; vistos.add(k); todos.push(x); }
+  if (!todos.length) { await tg('sendMessage', { chat_id: chat, text: `🕵️ Nada encontrado sobre “${esc(tema)}”. Não vou inventar: sem prova, sem conclusão.`, reply_markup: teclado() }); return; }
+  todos.sort((a, b) => (b.data || '').localeCompare(a.data || ''));
+  const base = todos.slice(0, 14);
+  const trad = await traduzirLote(base.map(x => x.titulo)); base.forEach((x, k) => { x.pt = x.i === 'pt' ? x.titulo : trad[k]; });
+  const fontes = new Set(todos.flatMap(x => String(x.fonte).split(', '))); const comEn = todos.filter(x => x.i !== 'pt').length;
+  const freq = {}; for (const x of todos) for (const w of new Set(U.tokens(x.pt || x.titulo))) if (!q.includes(w)) freq[w] = (freq[w] || 0) + 1;
+  const termos = Object.entries(freq).filter(e => e[1] >= 2).sort((a, b) => b[1] - a[1]).slice(0, 8).map(e => `${e[0]} (${e[1]})`);
+  const datas = todos.map(x => x.data).filter(Boolean).sort();
+  let analise = '';
+  if (GEMINI) {
+    try { analise = await gemini(`Você é o "Sherlock Holmes da conspiração": investigador frio, objetivo, para leigos, em português do Brasil. Tema: "${tema}".\nUse SOMENTE o dossiê abaixo. Não invente. Estrutura (títulos em MAIÚSCULAS):\nO CASO (o que é, 3 linhas)\nLINHA DO TEMPO (datas do dossiê)\nFATO (só o que as fontes afirmam diretamente)\nSINAL (o que se repete em fontes diferentes)\nHIPÓTESE (interpretação possível; marque como hipótese; cite o contra-argumento)\nO QUE NÃO FOI ENCONTRADO\nCOMO CONFERIR (3 passos)\nParecido não é confirmado.\n\nDOSSIÊ (${todos.length} itens, ${fontes.size} fontes):\n` + base.map(x => `- [${(x.data || '').slice(0, 10)}] ${x.pt} (${x.fonte})`).join('\n')); } catch (e) { console.error('IA:', e.message); }
+  }
+  if (!analise) analise = `O CASO\nEncontrei ${todos.length} matérias sobre “${tema}” em ${fontes.size} fontes${comEn ? `, ${comEn} em outro idioma (traduzidas)` : ''}, de ${(datas[0] || '').slice(0, 10)} a ${(datas[datas.length - 1] || '').slice(0, 10)}.\n\nO QUE SE REPETE\n${termos.length ? termos.join(', ') : 'nenhum termo se repete em 2+ matérias'}\n\nSINAL ou FATO?\n${fontes.size >= 3 ? 'Várias fontes diferentes falam disso: é um SINAL (repetição), ainda não prova.' : 'Poucas fontes: trate como FATO ÚNICO a confirmar.'}\n\nHIPÓTESE\n(sem IA ligada não faço interpretação — para a análise completa, crie o secret GEMINI_API_KEY)\n\nCOMO CONFERIR\n1) abra 2 links abaixo de fontes diferentes; 2) procure o documento original (órgão oficial); 3) veja se a data da primeira matéria é anterior às demais.`;
+  UL[chat] = analise;
+  const links = base.slice(0, 8).map(x => `• <a href="${esc(x.url)}">${esc(x.pt)}</a> <i>(${esc(String(x.fonte).slice(0, 40))}${x.data ? ' · ' + dataBR(Date.parse(x.data)) : ''})</i>`).join('\n');
+  await enviar(chat, `🕵️ <b>Investigação: ${esc(tema)}</b>\n\n${esc(analise)}\n\n<b>Provas (links originais):</b>\n${links}`);
+  await tg('sendMessage', { chat_id: chat, text: 'O que quer fazer agora?', reply_markup: { inline_keyboard: [[{ text: '🎧 Ouvir esta investigação', callback_data: 'aud:inv' }], ...MENU] } });
+}
+
+// ---------------- comandos e botões do Telegram ----------------
+const UL = {}; let ESPERA = null; let S_ = null;
+async function tratarTexto(chat, texto) {
+  const [cmd0, ...resto] = texto.trim().split(/\s+/); const cmd = cmd0.toLowerCase().replace(/@\w+$/, ''); const arg = resto.join(' ').trim();
+  if (cmd === '/hoje') await ultimas(chat, 24);
+  else if (cmd === '/menu') await tg('sendMessage', { chat_id: chat, text: '📋 Escolha:', reply_markup: teclado() });
+  else if (cmd === '/investigar') { if (arg) await investigar(chat, arg); else { ESPERA = chat; await enviar(chat, '🕵️ Qual tema investigar? Escreva a palavra na próxima mensagem.'); } }
+  else if (cmd === '/audio') await resumoAudio(chat);
+  else if (cmd === '/busca') {
+    if (!arg) { await enviar(chat, 'Use: /busca palavra'); return; }
+    const q = U.tokens(arg); const ach = S_.itens.filter(i => { const t = ' ' + U.norm(i.titulo + ' ' + i.resumo) + ' '; return q.every(w => t.includes(' ' + w)); }).sort((a, b) => b.t - a.t).slice(0, 10); await titulosPt(ach);
+    await enviar(chat, ach.length ? `🔎 <b>${esc(arg)}</b> (${ach.length})\n\n` + ach.map(i => `${selo(i)}<a href="${esc(i.url)}">${esc(i.tituloPt || i.titulo)}</a>\n    ${quem(i)}`).join('\n') : `Nada encontrado para “${esc(arg)}” nos últimos ${DIAS} dias. Tente /investigar ${esc(arg)} (busca ao vivo).`);
+  }
+  else if (cmd === '/vigiar') { if (arg && !C.vigiar.includes(arg)) C.vigiar.push(arg); await enviar(chat, `🔔 Vigiando: ${esc(C.vigiar.join(', ') || '—')}\n(avisa no máx. 1×/hora por palavra)`); }
+  else if (cmd === '/parar') { C.vigiar = C.vigiar.filter(p => U.norm(p) !== U.norm(arg)); await enviar(chat, `Vigiando: ${esc(C.vigiar.join(', ') || '—')}`); }
+  else if (cmd === '/lista') await enviar(chat, `🔔 Vigiando: ${esc(C.vigiar.join(', ') || 'nada ainda')}`);
+  else if (cmd === '/resumo') await resumoDoDia(S_, true);
+  else if (cmd === '/status') await enviar(chat, `✅ ${S_.itens.length} notícias guardadas (${DIAS} dias)\nÚltima varredura: ${S_.ultimaVarredura ? new Date(S_.ultimaVarredura).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : 'nunca'}\nIA: ${GEMINI ? 'ligada' : 'desligada (sem GEMINI_API_KEY)'}\nÁudio: edge-tts · Tradução: ${GEMINI ? 'Gemini' : 'Google grátis'}`);
+  else if (cmd === '/ajuda' || cmd === '/start') await tg('sendMessage', { chat_id: chat, parse_mode: 'HTML', text: '<b>Painel de botões</b> — toque abaixo.\n\nTambém: /investigar tema · /busca palavra · /vigiar palavra · /parar palavra · /audio · /resumo · /status\n\n<i>FATO, SINAL e HIPÓTESE sempre separados; parecido não é confirmado.</i>', reply_markup: teclado() });
+  else if (!cmd.startsWith('/') && ESPERA === chat) { ESPERA = null; await investigar(chat, texto.trim()); }
+}
+async function tratarBotao(q) {
+  const chat = q.message.chat.id; const d = q.data || '';
+  await tg('answerCallbackQuery', { callback_query_id: q.id });
+  if (d.startsWith('ult:')) await ultimas(chat, Number(d.slice(4)) || 24, q.message.message_id);
+  else if (d === 'sin') await sinais(chat);
+  else if (d === 'agora') await buscarAgora(chat);
+  else if (d === 'aud') await resumoAudio(chat);
+  else if (d === 'aud:inv') { if (UL[chat]) await enviarAudio(chat, UL[chat], '🎧 Investigação'); else await enviar(chat, 'Faça uma investigação primeiro.'); }
+  else if (d === 'inv') { ESPERA = chat; await enviar(chat, '🕵️ Qual tema investigar? Escreva a palavra na próxima mensagem (ex.: maçonaria, Drex, OMS).'); }
+}
+async function comandos(S) {
+  S_ = S; const minutos = Number(process.env.LOOP_MIN || 0); const fim = agora() + minutos * 6e4; let ultPull = agora();
+  do {
+    const r = await tg('getUpdates', { offset: C.offset, timeout: minutos && !DRY ? 25 : 0, allowed_updates: ['message', 'callback_query'] });
+    for (const u of r.result || []) {
+      C.offset = u.update_id + 1;
+      try {
+        if (u.callback_query) { if (!CHAT || String(u.callback_query.message.chat.id) === CHAT) await tratarBotao(u.callback_query); }
+        else if (u.message && u.message.text && (!CHAT || String(u.message.chat.id) === CHAT)) await tratarTexto(u.message.chat.id, u.message.text);
+      } catch (e) { console.error('erro no comando:', e.message); }
+    }
+    salvarCmd();
+    if (minutos && !DRY && agora() - ultPull > 5 * 6e4) { ultPull = agora(); spawnSync('git', ['pull', '--rebase', '--autostash', '-q', '-X', 'theirs']); S_ = Object.assign(S_, carregar()); }
+  } while (minutos && !DRY && agora() < fim);
 }
 
 // ---------------- principal ----------------
 (async () => {
   const modo = process.argv[2] || 'scan';
-  const S = carregar();
+  const S = carregar(); carregarCmd(S);
   if (modo === 'scan') { await varrer(S); await alertas(S); if (new Date().getUTCHours() >= 11) await resumoDoDia(S, false); }
-  else if (modo === 'comandos') await comandos(S);
+  else if (modo === 'comandos') { await comandos(S); salvarCmd(); return; }
   else if (modo === 'resumo') await resumoDoDia(S, true);
   salvar(S);
 })().catch(e => { console.error('ERRO:', e); process.exit(1); });

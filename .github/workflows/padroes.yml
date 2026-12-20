@@ -1,17 +1,16 @@
 name: padroes
 on:
   schedule:
-    - cron: '7 * * * *'      # a cada hora: só lê os comandos do Telegram (rápido)
-    - cron: '30 */2 * * *'   # a cada 2 h: varredura completa + alertas (+ resumo do dia após 08h de Brasília)
+    - cron: '*/30 * * * *'   # varredura completa + alertas (resumo do dia com áudio após 08h de Brasília)
   workflow_dispatch:
     inputs:
       modo:
-        description: 'scan | comandos | resumo'
+        description: 'scan | resumo'
         default: 'scan'
 permissions:
   contents: write
 concurrency:
-  group: padroes
+  group: padroes-scan
   cancel-in-progress: false
 jobs:
   rodar:
@@ -21,6 +20,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: { node-version: '22' }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: pip install edge-tts
       - name: Testes
         run: node --test tests/basico.test.js
       - name: Rodar
@@ -28,7 +30,7 @@ jobs:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          MODO: ${{ github.event.inputs.modo || (github.event.schedule == '7 * * * *' && 'comandos' || 'scan') }}
+          MODO: ${{ github.event.inputs.modo || 'scan' }}
         run: node src/main.js "$MODO"
       - name: Guardar estado
         run: |
@@ -37,5 +39,5 @@ jobs:
           git add data/state.json
           git diff --cached --quiet && exit 0
           git commit -m "estado"
-          git pull --rebase -X theirs || true
+          git pull --rebase --autostash -X theirs || true
           git push
