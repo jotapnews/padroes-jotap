@@ -179,13 +179,39 @@ async function alertas(S) {
 }
 
 // ---------------- resumo do dia (IA gratuita na nuvem, opcional) ----------------
-async function gemini(prompt) {
-  const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODELO}:generateContent`, {
-    method: 'POST', headers: { 'content-type': 'application/json', 'x-goog-api-key': GEMINI },
-    body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: { temperature: 0.3 } })
-  });
-  const j = await r.json(); if (!r.ok) throw new Error((j.error && j.error.message) || 'HTTP ' + r.status);
-  return (j.candidates?.[0]?.content?.parts || []).map(p => p.text).join('').trim();
+// várias IAs grátis em cadeia: usa a primeira que responder. Com chave (grátis nos sites) é estável; sem chave só as "públicas" (limitadas).
+const PROV = [
+  { n: 'Gemini', k: 'GEMINI_API_KEY', gem: true },
+  { n: 'Groq', k: 'GROQ_API_KEY', url: 'https://api.groq.com/openai/v1/chat/completions', models: ['llama-3.3-70b-versatile'] },
+  { n: 'Cerebras', k: 'CEREBRAS_API_KEY', url: 'https://api.cerebras.ai/v1/chat/completions', models: ['llama-3.3-70b'] },
+  { n: 'OpenRouter', k: 'OPENROUTER_API_KEY', url: 'https://openrouter.ai/api/v1/chat/completions', models: ['meta-llama/llama-3.3-70b-instruct:free', 'deepseek/deepseek-chat-v3-0324:free'] },
+  { n: 'Mistral', k: 'MISTRAL_API_KEY', url: 'https://api.mistral.ai/v1/chat/completions', models: ['mistral-small-latest'] },
+  { n: 'OpenCode', k: 'OPENCODE_API_KEY', pub: 'public', url: 'https://opencode.ai/zen/v1/chat/completions', models: ['big-pickle', 'deepseek-v4.1-flash-free', 'mimo-v2.6-flash-free'] },
+  { n: 'Pollinations', pub: '', url: 'https://text.pollinations.ai/openai', models: ['openai-fast'] }
+];
+const KEYED = PROV.some(p => process.env[p.k]);
+let IA_ULTIMA = '';
+async function chamar(p, key, prompt, modelo) {
+  const ctl = AbortSignal.timeout(25000);
+  if (p.gem) {
+    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODELO}:generateContent`, { method: 'POST', signal: ctl, headers: { 'content-type': 'application/json', 'x-goog-api-key': key }, body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: { temperature: 0.3 } }) });
+    const j = await r.json(); if (!r.ok) throw new Error((j.error && j.error.message) || 'HTTP ' + r.status);
+    return (j.candidates?.[0]?.content?.parts || []).map(x => x.text).join('').trim();
+  }
+  const r = await fetch(p.url, { method: 'POST', signal: ctl, headers: { 'content-type': 'application/json', ...(key ? { authorization: 'Bearer ' + key } : {}) }, body: JSON.stringify({ model: modelo, temperature: 0.3, messages: [{ role: 'user', content: prompt }] }) });
+  const j = await r.json().catch(() => ({})); const t = j.choices?.[0]?.message?.content;
+  if (!r.ok || !t) throw new Error((j.error && (j.error.message || j.error.type)) || 'HTTP ' + r.status);
+  return String(t).replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+}
+async function gemini(prompt) {   // (nome mantido) = pergunta à primeira IA que responder
+  const erros = [];
+  for (const p of PROV) {
+    const key = process.env[p.k] || p.pub; if (key === undefined) continue;
+    for (const m of p.models || [null]) {
+      try { const t = await chamar(p, key, prompt, m); if (t && t.length > 5) { IA_ULTIMA = p.n; return t; } } catch (e) { erros.push(p.n + ': ' + String(e.message).slice(0, 60)); }
+    }
+  }
+  throw new Error('nenhuma IA respondeu — ' + erros.slice(0, 4).join(' | '));
 }
 
 function topo(S, n, horas = 24) {
@@ -198,13 +224,13 @@ async function resumoDoDia(S, forcar) {
   if (!forcar && S.resumoDia === dia) return;
   const lista = topo(S, 12); if (!lista.length || !CHAT) return;
   let corpo = '';
-  if (GEMINI) {
+  {
     try {
       const base = lista.map((i, k) => `${k + 1}. [${i.n} sites${i.vm ? ', ligado aos temas' : ''}] ${i.titulo} — ${i.resumo.slice(0, 200)} (idioma ${i.i})`).join('\n');
       corpo = await gemini(`Você escreve para leigos, em português do Brasil, simples e objetivo. Com as notícias abaixo faça:\n1) RESUMO DO DIA (5 a 8 linhas).\n2) O QUE SE REPETE (padrões entre as notícias).\n3) ANÁLISE PREDITIVA: o que pode acontecer nos próximos dias/semanas, marcando sempre HIPÓTESE (nunca como fato).\nRegras: separe FATO (o que a fonte disse), SINAL (repetido por fontes independentes) e HIPÓTESE (interpretação). Não invente nada: se faltar prova, escreva "não encontrado". Sem propaganda, sem links de venda.\n\nNOTÍCIAS:\n${base}`);
     } catch (e) { console.error('IA falhou:', e.message); }
   }
-  if (!corpo) corpo = '(sem IA nesta rodada — lista objetiva)\n' + lista.map(i => `• ${i.titulo}`).join('\n');
+  if (!corpo) corpo = '(nenhuma IA respondeu nesta rodada — lista objetiva)\n' + lista.map(i => `• ${i.titulo}`).join('\n');
   const fontes = lista.map(i => `${selo(i)}${link(i)}`).join('\n');
   await enviar(CHAT, `📰 <b>Resumo do dia — ${dia}</b>\n\n${esc(corpo)}\n\n<b>Provas (links originais):</b>\n${fontes}`);
   S.resumoDia = dia;
@@ -220,7 +246,7 @@ async function traduzirLote(lista) {
   const junto = pend.map(k => lista[k].replace(/\n/g, ' ')).join('\n');
   let res = null;
   try {
-    if (GEMINI) { const r = await gemini('Traduza cada linha para português do Brasil, mantendo exatamente uma linha por linha, sem comentários:\n' + junto); res = r.split('\n'); }
+    if (KEYED) { const r = await gemini('Traduza cada linha para português do Brasil, mantendo exatamente uma linha por linha, sem comentários:\n' + junto); res = r.split('\n'); }
     else { const r = await fetch('https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=pt&dt=t&q=' + encodeURIComponent(junto)); const j = await r.json(); res = j[0].map(x => x[0]).join('').split('\n'); }
   } catch (e) { console.error('tradução falhou:', e.message); }
   if (!res || res.length !== pend.length) {   // plano B: MyMemory, linha a linha (limite pequeno)
@@ -320,7 +346,7 @@ async function resumoAudio(chat) {
   const top = topo(S_, 8); if (!top.length) { await enviar(chat, 'Sem notícias guardadas ainda.'); return; }
   await titulosPt(top);
   let texto = '';
-  if (GEMINI) { try { texto = await gemini('Escreva em português simples, para ser lido em voz alta (máx. 12 frases), um resumo do que está acontecendo, citando que parecido não é confirmado. Notícias:\n' + top.map(i => '- ' + (i.tituloPt || i.titulo)).join('\n')); } catch {} }
+  { try { texto = await gemini('Escreva em português simples, para ser lido em voz alta (máx. 12 frases), um resumo do que está acontecendo, citando que parecido não é confirmado. Notícias:\n' + top.map(i => '- ' + (i.tituloPt || i.titulo)).join('\n')); } catch {} }
   if (!texto) texto = 'Resumo das últimas horas. ' + top.map(i => (i.tituloPt || i.titulo)).join('. ') + '. Parecido não é confirmado; confira as fontes.';
   await enviar(chat, '🎧 Gerando o áudio…'); await enviarAudio(chat, texto, '🎧 Resumo das últimas horas'); await renovarMenu(chat);
 }
@@ -351,10 +377,10 @@ async function investigar(chat, tema, origem) {
   const termos = Object.entries(freq).filter(e => e[1] >= 2).sort((a, b) => b[1] - a[1]).slice(0, 8).map(e => `${e[0]} (${e[1]})`);
   const datas = todos.map(x => x.data).filter(Boolean).sort();
   let analise = '';
-  if (GEMINI) {
+  {
     try { analise = await gemini(`Você é o "Sherlock Holmes da conspiração": investigador frio, objetivo, para leigos, em português do Brasil. Tema: "${tema}".\nUse SOMENTE o dossiê abaixo. Não invente. Estrutura (títulos em MAIÚSCULAS):\nO CASO (o que é, 3 linhas)\nLINHA DO TEMPO (datas do dossiê)\nFATO (só o que as fontes afirmam diretamente)\nSINAL (o que se repete em fontes diferentes)\nHIPÓTESE (interpretação possível; marque como hipótese; cite o contra-argumento)\nO QUE NÃO FOI ENCONTRADO\nCOMO CONFERIR (3 passos)\nParecido não é confirmado.\n\nDOSSIÊ (${todos.length} itens, ${fontes.size} fontes):\n` + base.map(x => `- [${(x.data || '').slice(0, 10)}] ${x.pt} (${x.fonte})`).join('\n')); } catch (e) { console.error('IA:', e.message); }
   }
-  if (!analise) analise = `O CASO\nEncontrei ${todos.length} matérias sobre “${tema}” em ${fontes.size} fontes${comEn ? `, ${comEn} em outro idioma (traduzidas)` : ''}, de ${(datas[0] || '').slice(0, 10)} a ${(datas[datas.length - 1] || '').slice(0, 10)}.\n\nO QUE SE REPETE\n${termos.length ? termos.join(', ') : 'nenhum termo se repete em 2+ matérias'}\n\nSINAL ou FATO?\n${fontes.size >= 3 ? 'Várias fontes diferentes falam disso: é um SINAL (repetição), ainda não prova.' : 'Poucas fontes: trate como FATO ÚNICO a confirmar.'}\n\nHIPÓTESE\n(sem IA ligada não faço interpretação — para a análise completa, crie o secret GEMINI_API_KEY)\n\nCOMO CONFERIR\n1) abra 2 links abaixo de fontes diferentes; 2) procure o documento original (órgão oficial); 3) veja se a data da primeira matéria é anterior às demais.`;
+  if (!analise) analise = `O CASO\nEncontrei ${todos.length} matérias sobre “${tema}” em ${fontes.size} fontes${comEn ? `, ${comEn} em outro idioma (traduzidas)` : ''}, de ${(datas[0] || '').slice(0, 10)} a ${(datas[datas.length - 1] || '').slice(0, 10)}.\n\nO QUE SE REPETE\n${termos.length ? termos.join(', ') : 'nenhum termo se repete em 2+ matérias'}\n\nSINAL ou FATO?\n${fontes.size >= 3 ? 'Várias fontes diferentes falam disso: é um SINAL (repetição), ainda não prova.' : 'Poucas fontes: trate como FATO ÚNICO a confirmar.'}\n\nHIPÓTESE\n(nenhuma IA respondeu agora, então não interpreto — crie uma chave GRÁTIS: GROQ_API_KEY ou GEMINI_API_KEY)\n\nCOMO CONFERIR\n1) abra 2 links abaixo de fontes diferentes; 2) procure o documento original (órgão oficial); 3) veja se a data da primeira matéria é anterior às demais.`;
   UL[chat] = analise;
   const links = base.slice(0, 8).map(x => `• <a href="${esc(x.url)}">${esc(x.pt)}</a> <i>(${esc(String(x.fonte).slice(0, 40))}${x.data ? ' · ' + dataBR(Date.parse(x.data)) : ''})</i>`).join('\n');
   await enviar(chat, `🕵️ <b>Investigação: ${esc(origem ? (origem.tituloPt || origem.titulo).slice(0, 90) : tema)}</b>\n\n${formatarAnalise(analise, [...q, ...termos.map(t => t.split(' ')[0])])}\n\n<b>Provas (links originais):</b>\n${links}`);
@@ -380,7 +406,7 @@ async function tratarTexto(chat, texto) {
   else if (cmd === '/parar') { C.vigiar = C.vigiar.filter(p => U.norm(p) !== U.norm(arg)); await enviar(chat, `Vigiando: ${esc(C.vigiar.join(', ') || '—')}`); }
   else if (cmd === '/lista') await enviar(chat, `🔔 Vigiando: ${esc(C.vigiar.join(', ') || 'nada ainda')}`);
   else if (cmd === '/resumo') await resumoDoDia(S_, true);
-  else if (cmd === '/status') await enviar(chat, `✅ ${S_.itens.length} notícias guardadas (${DIAS} dias)\nÚltima varredura: ${S_.ultimaVarredura ? new Date(S_.ultimaVarredura).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : 'nunca'}\nIA: ${GEMINI ? 'ligada' : 'desligada (sem GEMINI_API_KEY)'}\nÁudio: edge-tts · Tradução: ${GEMINI ? 'Gemini' : 'Google grátis'}`);
+  else if (cmd === '/status') await enviar(chat, `✅ ${S_.itens.length} notícias guardadas (${DIAS} dias)\nÚltima varredura: ${S_.ultimaVarredura ? new Date(S_.ultimaVarredura).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : 'nunca'}\nIA: ${KEYED ? 'com chave grátis' : 'só as públicas (limitadas)'}${IA_ULTIMA ? ' · última: ' + IA_ULTIMA : ''}\nProvedores: ${PROV.map(p => (process.env[p.k] ? '✅' : (p.pub !== undefined ? '🌐' : '—')) + p.n).join(' ')}\nÁudio: edge-tts · Tradução: ${KEYED ? 'IA' : 'Google grátis'}`);
   else if (cmd === '/ajuda' || cmd === '/start') await renovarMenu(chat, null, '<b>Painel de botões</b> — toque abaixo. Escreva “#2” para investigar a matéria 2 da última lista.\n\nTambém: /investigar tema · /busca palavra · /vigiar palavra · /parar palavra · /audio · /resumo · /status\n\n<i>FATO, SINAL e HIPÓTESE sempre separados; parecido não é confirmado.</i>');
   else if (!cmd.startsWith('/') && ESPERA === chat) { ESPERA = null; await investigar(chat, texto.trim()); }
 }
