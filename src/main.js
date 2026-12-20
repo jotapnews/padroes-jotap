@@ -127,7 +127,7 @@ const link = i => `<a href="${esc(i.url)}">${esc(i.titulo)}</a>`;
 const selo = i => (i.vm ? '🔴 ' : '') + (i.n > 1 ? `[${i.n} sites] ` : '');
 function nomeTemas(i) { return i.tem.map(id => porId[id] ? porId[id].pt : '').filter(Boolean).join(', '); }
 
-const LOTE = 30;   // matérias por clique
+const LOTE = 50;   // matérias por lote (o ciclo manda lote após lote sozinho até a fila acabar)
 const espera = ms => new Promise(r => setTimeout(r, ms));
 const RUIM = /whatsapp|logo|icon|sprite|avatar|placeholder|pixel|\.svg|\.gif/i;
 async function fotoDe(i) {
@@ -348,25 +348,49 @@ async function ultimas(chat, H) {
   await renovarMenu(chat, l.length > LOTE ? [{ text: `➕ Mais ${Math.min(LOTE, l.length - LOTE)} (restam ${l.length - LOTE})`, callback_data: 'ult:' + H }] : null);
 }
 
-async function buscarAgora(chat) {
-  await enviar(chat, '🔎 Lendo todas as fontes agora… (cerca de 1 minuto)');
+async function buscarAgora(chat, auto) {
+  if (!auto) await enviar(chat, '🔎 Lendo todas as fontes agora… (cerca de 1 minuto)');
   const fontes = lerJson(path.join(DIR, 'fontes.json'), []);
   const novos = []; const fila = fontes.slice();
   await Promise.all(Array.from({ length: 20 }, async () => { for (let f; (f = fila.pop());) { try { for (const it of (await lerFonte(f)).slice(0, 20)) { const n = ingerir(S_, f, it); if (n) novos.push(n); } } catch {} } }));
   FILA[chat] = (FILA[chat] || []).filter(i => !jaEnviado(i)).concat(novos).sort((a, b) => pontuacao(b) - pontuacao(a)); salvarFila();
-  if (!FILA[chat].length) { await enviar(chat, 'Nada novo nas fontes agora — tudo o que apareceu já foi mostrado.'); await renovarMenu(chat); return; }
-  await enviar(chat, `🔎 <b>${novos.length} matérias novas</b> achadas agora · <b>${FILA[chat].length} na fila</b> — vou mandando de ${LOTE} em ${LOTE} até acabar o ciclo`);
-  await enviarLote(chat);
+  if (!FILA[chat].length) { if (!auto) { await enviar(chat, 'Nada novo nas fontes agora — tudo o que apareceu já foi mostrado.'); await renovarMenu(chat); } return; }
+  if (C.ciclo && C.ciclo.ativo) {   // já tem ciclo rodando: só entra na fila dele
+    C.ciclo.total += novos.length; salvarCmd();
+    if (!auto) await enviar(chat, `🔎 <b>${novos.length} matérias novas</b> entraram na fila do ciclo #${C.ciclo.n} · <b>${FILA[chat].length} na fila</b> — continuo sozinho.`);
+    return;
+  }
+  iniciarCiclo(chat, FILA[chat].length);
+  await enviar(chat, `🔄 <b>Novo ciclo #${C.ciclo.n} começou</b>\n🔎 <b>${novos.length} matérias novas</b> achadas · <b>${FILA[chat].length} na fila</b> — mando de ${LOTE} em ${LOTE} sozinho, sem precisar tocar em nada, até acabar o ciclo.`);
 }
-async function enviarLote(chat) {
+function iniciarCiclo(chat, total) { C.ciclo = { ativo: true, n: ((C.ciclo && C.ciclo.n) || 0) + 1, enviadas: 0, total, chat: String(chat), ini: agora() }; salvarCmd(); }
+// manda UM lote (até LOTE) e devolve quantos cartões saíram; erro em 1 cartão nunca para o ciclo; passou do limite de tempo, o resto volta à fila e o próximo job continua
+async function enviarLote(chat, limite) {
   FILA[chat] = (FILA[chat] || []).filter(i => !jaEnviado(i));   // nunca repete o que já foi enviado
   const lote = FILA[chat].splice(0, LOTE); salvarFila();
-  if (!lote.length) { await enviar(chat, 'A fila acabou. Toque em 🔎 Buscar novas agora para ler as fontes de novo.'); await renovarMenu(chat); return; }
-  await resumirLote(lote); numerar(chat, lote);
-  await enviar(chat, `📦 <b>Lote de ${lote.length}</b> — escreva “#2” ou toque em 🕵️ para investigar`);
-  let n = 0; for (const i of lote) { await cartao(chat, i, ++n); await espera(DRY ? 0 : 3000); }
-  const resta = FILA[chat].length;
-  await renovarMenu(chat, resta ? [{ text: `➕ Mais ${Math.min(LOTE, resta)} (restam ${resta})`, callback_data: 'mais' }] : null, resta ? `Restam ${resta} na fila.` : 'Fila terminada ✅');
+  if (!lote.length) return 0;
+  try { await resumirLote(lote); } catch (e) { console.error('resumo do lote falhou:', e.message); }
+  numerar(chat, lote);
+  const resta0 = FILA[chat].length;
+  try { await enviar(chat, `📦 <b>Lote de ${lote.length}</b>${resta0 ? ` · depois dele restam ${resta0}` : ' · é o último'} — escreva “#2” ou toque em 🕵️ para investigar`); } catch (e) { console.error(e.message); }
+  let n = 0, feitos = 0;
+  for (let k = 0; k < lote.length; k++) {
+    if (limite && agora() > limite) { FILA[chat].unshift(...lote.slice(k)); break; }
+    try { await cartao(chat, lote[k], ++n); feitos++; } catch (e) { console.error('cartão falhou (segue o ciclo):', e.message); }
+    salvarCmd(); await espera(DRY ? 0 : 3000);
+  }
+  salvarFila(); salvarCmd();
+  return feitos;
+}
+// um passo do ciclo: manda um lote; quando a fila zera, avisa que o ciclo acabou
+async function passoCiclo(limite) {
+  const cy = C.ciclo; if (!cy || !cy.ativo) return;
+  const chat = cy.chat || CHAT;
+  cy.enviadas += await enviarLote(chat, limite); salvarCmd();
+  if (!(FILA[chat] || []).length) {
+    cy.ativo = false; cy.fim = agora(); salvarCmd();
+    await renovarMenu(chat, null, `✅ <b>Ciclo #${cy.n} concluído</b> — ${cy.enviadas} matérias enviadas.\nAviso aqui quando começar o <b>novo ciclo</b> (leio as fontes sozinho a cada ~30 min).`);
+  }
 }
 
 async function sinais(chat) {
@@ -492,7 +516,7 @@ async function tratarBotao(q) {
   if (d.startsWith('ult:')) { const [, h] = d.split(':'); await ultimas(chat, Number(h) || 24); }
   else if (d.startsWith('inv:')) await investigarItem(chat, d.slice(4));
   else if (d.startsWith('ler:')) await lerAqui(chat, d.slice(4));
-  else if (d === 'mais') await enviarLote(chat);
+  else if (d === 'mais') { if (!(C.ciclo && C.ciclo.ativo) && (FILA[chat] || []).length) { iniciarCiclo(chat, FILA[chat].length); await enviar(chat, `🔄 <b>Ciclo #${C.ciclo.n} retomado</b> — ${FILA[chat].length} na fila, mando sozinho de ${LOTE} em ${LOTE}.`); } else if (!(FILA[chat] || []).length) await enviar(chat, 'A fila acabou. Aviso quando começar o novo ciclo.'); }
   else if (d.startsWith('det:')) { const q = (C.dets || {})[d.slice(4)]; if (!q) { await enviar(chat, 'Essa pergunta expirou. Faça de novo.'); return; } await perguntar(chat, 'Detalhe melhor, com mais números e fontes: ' + q, false); }
   else if (d === 'sin') await sinais(chat);
   else if (d === 'agora') await buscarAgora(chat);
@@ -502,8 +526,11 @@ async function tratarBotao(q) {
 }
 async function comandos(S) {
   S_ = S; carregarMenu(); carregarFila(S_); const minutos = Number(process.env.LOOP_MIN || 0); const fim = agora() + minutos * 6e4; let ultPull = agora();
+  const limiteEnvio = minutos ? fim + 2 * 6e4 : agora() + 10 * 6e4;   // folga p/ terminar o cartão em curso antes do job morrer
+  if (C.ciclo && C.ciclo.ativo && !(FILA[C.ciclo.chat] || []).length) { C.ciclo.ativo = false; }   // ciclo órfão (fila já vazia)
   do {
-    const r = await tg('getUpdates', { offset: C.offset, timeout: minutos && !DRY ? 25 : 0, allowed_updates: ['message', 'callback_query'] });
+    const ciclando = C.ciclo && C.ciclo.ativo;
+    const r = await tg('getUpdates', { offset: C.offset, timeout: minutos && !DRY && !ciclando ? 25 : 0, allowed_updates: ['message', 'callback_query'] });
     for (const u of r.result || []) {
       C.offset = u.update_id + 1;
       try {
@@ -513,6 +540,10 @@ async function comandos(S) {
       } catch (e) { console.error('erro no comando:', e.message); }
     }
     salvarCmd();
+    try {
+      if (C.ciclo && C.ciclo.ativo) await passoCiclo(limiteEnvio);   // continua sozinho: lote após lote até a fila zerar
+      else if (CHAT && minutos && !DRY && agora() > (C.proxBusca || 0)) { C.proxBusca = agora() + 30 * 6e4; salvarCmd(); await buscarAgora(CHAT, true); }   // fila vazia: a cada ~30 min procura matérias novas e, se houver, anuncia o NOVO CICLO
+    } catch (e) { console.error('ciclo:', e.message); }
     if (minutos && !DRY && agora() - ultPull > 5 * 6e4) { ultPull = agora(); spawnSync('git', ['pull', '--rebase', '--autostash', '-q', '-X', 'theirs']); S_ = Object.assign(S_, carregar()); }
   } while (minutos && !DRY && agora() < fim);
 }
