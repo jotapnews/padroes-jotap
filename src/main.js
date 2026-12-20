@@ -38,6 +38,10 @@ function salvar(S) {
   fs.writeFileSync(ESTADO, JSON.stringify(S));
 }
 
+const MENU_F = path.join(DIR, 'menu.json');
+let M = { menu: {}, num: {} };
+function carregarMenu() { M = Object.assign({ menu: {}, num: {} }, lerJson(MENU_F, {})); }
+function salvarMenu() { if (DRY) return; fs.mkdirSync(DIR, { recursive: true }); fs.writeFileSync(MENU_F, JSON.stringify(M)); }
 let C = { offset: 0, vigiar: [] };
 function carregarCmd(S) { C = Object.assign({ offset: 0, vigiar: [] }, lerJson(CMD, {})); if (!C.offset && S.offset) C.offset = S.offset; if (!C.vigiar.length && S.vigiar && S.vigiar.length) C.vigiar = S.vigiar; }
 function salvarCmd() { if (DRY) return; fs.mkdirSync(DIR, { recursive: true }); fs.writeFileSync(CMD, JSON.stringify(C)); }
@@ -118,19 +122,33 @@ async function fotoDe(i) {
   if (i.img && !RUIM.test(i.img)) return i.img;
   try { const r = await U.baixar(i.url, { timeout: 8000 }); const m = U.metaImg(U.decodificar(r.buf, r.tipo)); return /^https?:/i.test(m) && !RUIM.test(m) ? m : ''; } catch { return ''; }
 }
+// destaque "bater o olho": termos conspiracionais = 🔴 + negrito; siglas, números e dinheiro = negrito (Telegram não tem texto colorido)
+const escRe = x => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function negrito(txt, termos = [], vermelho = true) {
+  const t = esc(txt || ''); const lista = [...new Set(termos.map(x => String(x).replace(/^👍 /, '')).filter(x => x.length >= 3))].sort((a, b) => b.length - a.length);
+  const ci = x => [...x].map(ch => ch.toLowerCase() !== ch.toUpperCase() ? `[${ch.toLowerCase()}${ch.toUpperCase()}]` : escRe(ch)).join('');
+  const gen = ['R\\$\\s?[\\d.,]+(?:\\s?(?:mil|milh[õo]es|bilh[õo]es|bi|mi))?', '\\d+(?:[.,]\\d+)?\\s?%', '(?<![\\p{L}\\d])(?!FATO|SINAL|HIPÓTESE)[A-ZÁÉÍÓÚ]{3,}(?![\\p{L}\\d])', '\\b(?:19|20)\\d\\d\\b'];
+  const alt = [...lista.map(x => '(?<![\\p{L}\\d])' + ci(esc(x)) + '(?![\\p{L}\\d])'), ...gen];
+  const set = new Set(lista.map(x => esc(x).toLowerCase()));
+  return t.replace(new RegExp(alt.join('|'), 'gu'), m => (vermelho && set.has(m.toLowerCase()) ? '🔴<b>' : '<b>') + m + '</b>');
+}
+const CAB = /^[A-ZÁÉÍÓÚÂÊÔÃÕÇ0-9 ,()\/?\-]{4,40}$/;
+function formatarAnalise(txt, termos) {
+  return String(txt).split('\n').map(l => { const k = l.trim(); if (CAB.test(k)) return '<b>' + esc(k) + '</b>'; return negrito(l, termos).replace(/(FATO)/g, '✅ <b>$1</b>').replace(/(SINAL)/g, '🟠 <b>$1</b>').replace(/(HIPÓTESE)/g, '💭 <b>$1</b>'); }).join('\n');
+}
 const dataBR = t => { const d = new Date(t - 3 * 36e5).toISOString(); return d.slice(8, 10) + '/' + d.slice(5, 7) + ' ' + d.slice(11, 16); };
 const quem = i => `<i>📅 ${dataBR(i.t)} · ${esc(i.fontes[0])}${i.n > 1 ? ' +' + (i.n - 1) + ' sites' : ''}</i>`;
 function porque(i) {
   if (!i.vm) return '';
   const t = i.tem.map(id => porId[id]).filter(Boolean)[0];
   const termos = i.ter.slice(0, 4).join(', ');
-  return `🔴 <b>CONSPIRACIONAL — por quê:</b> ${termos ? 'cita ' + esc(termos) : 'aparece junto de temas globais'}${t ? ` · tema: ${esc(t.pt)}${t.linha ? ' — ' + esc(String(t.linha).slice(0, 130)) : ''}` : ''}${i.gl ? ' · ligado a ' + esc(i.gl) : ''}. <i>Parecido não é confirmado.</i>\n`;
+  return `🔴 <b>CONSPIRACIONAL — por quê:</b> ${termos ? 'cita <b>' + esc(termos) + '</b>' : 'aparece junto de temas globais'}${t ? ` · tema: ${esc(t.pt)}${t.linha ? ' — ' + esc(String(t.linha).slice(0, 130)) : ''}` : ''}${i.gl ? ' · ligado a ' + esc(i.gl) : ''}. <i>Parecido não é confirmado.</i>\n`;
 }
-async function cartao(chat, i) {
+async function cartao(chat, i, n) {
   if (!ehPt(i) && !i.tituloPt) await titulosPt([i]);
   const tit = i.tituloPt || i.titulo;
-  const legenda = `${i.vm ? '🔴 ' : ''}${i.n > 1 ? `[${i.n} sites] ` : ''}<b>${esc(tit)}</b>${i.tituloPt ? ' 🌐' : ''}\n${i.tituloPt ? '<i>' + esc(i.titulo.slice(0, 120)) + '</i>\n' : ''}${porque(i)}${!i.vm && ehPt(i) && i.resumo ? esc(i.resumo.slice(0, 200)) + '\n' : ''}${nomeTemas(i) && !i.vm ? '🏷 ' + esc(nomeTemas(i)) + '\n' : ''}${quem(i)}`.slice(0, 1000);
-  const botoes = { inline_keyboard: [[{ text: '📖 Ler aqui', callback_data: 'ler:' + i.id }, { text: '🔗 Site original', url: i.url }]] };
+  const legenda = `${n ? '<b>#' + n + '</b> ' : ''}${i.vm ? '🔴 ' : ''}${i.n > 1 ? `[${i.n} sites] ` : ''}${negrito(tit, i.ter)}${i.tituloPt ? ' 🌐' : ''}\n${i.tituloPt ? '<i>' + esc(i.titulo.slice(0, 120)) + '</i>\n' : ''}${porque(i)}${ehPt(i) && i.resumo ? negrito(i.resumo.slice(0, 200), i.ter) + '\n' : ''}${nomeTemas(i) && !i.vm ? '🏷 ' + esc(nomeTemas(i)) + '\n' : ''}${quem(i)}`.slice(0, 1000);
+  const botoes = { inline_keyboard: [[{ text: '📖 Ler aqui', callback_data: 'ler:' + i.id }, { text: '🕵️ Investigar', callback_data: 'inv:' + i.id }], [{ text: '🔗 Site original', url: i.url }]] };
   marcarEnviado(i);
   const foto = await fotoDe(i);
   if (foto) { const r = await tg('sendPhoto', { chat_id: chat, photo: foto, caption: legenda, parse_mode: 'HTML', reply_markup: botoes }); if (r.ok) return; }
@@ -145,8 +163,10 @@ async function alertas(S) {
   const sinais = novos.filter(i => i.vm).sort((a, b) => (b.forte + b.n) - (a.forte + a.n)).slice(0, 6);
   const resto = novos.filter(i => !i.vm).sort((a, b) => (b.n * 2 + (b.img ? 1 : 0)) - (a.n * 2 + (a.img ? 1 : 0))).slice(0, MAX_ALERTAS - sinais.length);
   const envio = [...sinais, ...resto];
-  if (envio.length) await tg('sendMessage', { chat_id: CHAT, parse_mode: 'HTML', text: `🆕 <b>${novos.length} notícias novas</b> — ${envio.length} destaques abaixo\n<i>Parecido não é confirmado — confira a fonte.</i>`, reply_markup: teclado() });
-  for (const i of envio) { await cartao(CHAT, i); await espera(DRY ? 0 : 3500); }
+  if (envio.length) numerar(CHAT, envio);
+  await enviar(CHAT, `🆕 <b>${novos.length} notícias novas</b> — ${envio.length} destaques abaixo\n<i>Parecido não é confirmado — confira a fonte. Toque em 🕵️ ou escreva “#2” para investigar.</i>`);
+  let n = 0; for (const i of envio) { await cartao(CHAT, i, ++n); await espera(DRY ? 0 : 3500); }
+  if (envio.length) await renovarMenu(CHAT);
   for (const i of novos) i.alertado = true;
   // palavras vigiadas: no máximo 1 aviso por hora por palavra
   for (const p of C.vigiar) {
@@ -241,16 +261,22 @@ const MENU = [
 ];
 const teclado = extra => ({ inline_keyboard: [...(extra ? [extra] : []), ...MENU] });
 const pontuacao = i => (i.vm ? 3 : 0) + i.n * 2 + i.forte + (i.img ? 0.5 : 0);
+async function renovarMenu(chat, extra, texto) {   // apaga o menu velho e abre um novo no fim (economiza mensagens)
+  const velho = M.menu[chat]; if (velho && !DRY) await tg('deleteMessage', { chat_id: chat, message_id: velho });
+  const r = await tg('sendMessage', { chat_id: chat, text: texto || '📋 O que mais?', reply_markup: teclado(extra) });
+  if (r.result && r.result.message_id) M.menu[chat] = r.result.message_id; salvarMenu();
+}
+function numerar(chat, itens) { M.num[chat] = itens.map(i => i.id); }
 const hhmm = () => new Date(agora() - 3 * 36e5).toISOString().slice(11, 16) + ' (Brasília)';
 
-async function ultimas(chat, H, msgId) {
+async function ultimas(chat, H, off = 0) {
   const l = S_.itens.filter(i => i.t > agora() - H * 36e5).sort((a, b) => pontuacao(b) - pontuacao(a));
-  const top = l.slice(0, 10); await titulosPt(top);
-  const txt = `🆕 <b>Últimas ${H}h</b> — ${l.length} notícias (${l.filter(i => i.vm).length} 🔴) · atualizado ${hhmm()}\n\n` +
-    (top.map(i => `${selo(i)}<a href="${esc(i.url)}">${esc(i.tituloPt || i.titulo)}</a>${i.tituloPt ? ' 🌐' : ''}\n    ${quem(i)}`).join('\n') || 'Nada novo nesse período.');
-  const kb = teclado([{ text: '🔄 Atualizar', callback_data: 'ult:' + H }]);
-  if (msgId && !DRY) { const r = await tg('editMessageText', { chat_id: chat, message_id: msgId, text: txt, parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: kb }); if (r.ok) return; }
-  await tg('sendMessage', { chat_id: chat, text: txt, parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: kb });
+  const lote = l.slice(off, off + 5);
+  if (!lote.length) { await enviar(chat, 'Nada novo nesse período.'); await renovarMenu(chat); return; }
+  numerar(chat, lote);
+  await enviar(chat, `🆕 <b>Últimas ${H}h</b> — ${l.length} notícias (${l.filter(i => i.vm).length} 🔴) · ${off + 1} a ${off + lote.length} · ${hhmm()}\n<i>Toque em 🕵️ ou escreva “#2” para investigar.</i>`);
+  let n = 0; for (const i of lote) { await cartao(chat, i, ++n); await espera(DRY ? 0 : 2500); }
+  await renovarMenu(chat, off + 5 < l.length ? [{ text: '➕ Mais 5', callback_data: `ult:${H}:${off + 5}` }, { text: '🔄 Atualizar', callback_data: 'ult:' + H }] : [{ text: '🔄 Atualizar', callback_data: 'ult:' + H }]);
 }
 
 async function buscarAgora(chat) {
@@ -258,11 +284,13 @@ async function buscarAgora(chat) {
   const fontes = lerJson(path.join(DIR, 'fontes.json'), []).sort(() => Math.random() - 0.5).slice(0, 220);
   const novos = []; const fila = fontes.slice();
   await Promise.all(Array.from({ length: 16 }, async () => { for (let f; (f = fila.pop());) { try { for (const it of (await lerFonte(f)).slice(0, 15)) { const n = ingerir(S_, f, it); if (n) novos.push(n); } } catch {} } }));
-  if (!novos.length) { await tg('sendMessage', { chat_id: chat, text: 'Nada novo nessas fontes agora.', reply_markup: teclado() }); return; }
+  if (!novos.length) { await enviar(chat, 'Nada novo nessas fontes agora.'); await renovarMenu(chat); return; }
   const top = novos.sort((a, b) => pontuacao(b) - pontuacao(a)).slice(0, 6);
-  await tg('sendMessage', { chat_id: chat, text: `🔎 <b>${novos.length} matérias novas</b> acabaram de aparecer — as ${top.length} mais fortes:`, parse_mode: 'HTML', reply_markup: teclado() });
-  for (const i of top) { await cartao(chat, i); await espera(2500); }
+  numerar(chat, top);
+  await enviar(chat, `🔎 <b>${novos.length} matérias novas</b> acabaram de aparecer — as ${top.length} mais fortes:`);
+  let n = 0; for (const i of top) { await cartao(chat, i, ++n); await espera(2500); }
   for (const i of novos) i.alertado = true;
+  await renovarMenu(chat);
 }
 
 async function lerAqui(chat, id) {
@@ -271,18 +299,21 @@ async function lerAqui(chat, id) {
   await enviar(chat, '📖 Abrindo a matéria aqui dentro… (uns 10 s)');
   let ps = [];
   try { const r = await U.baixar(i.url, { timeout: 12000 }); ps = U.extrairTexto(U.decodificar(r.buf, r.tipo)); } catch (e) { console.error('ler:', e.message); }
-  if (!ps.length) { await tg('sendMessage', { chat_id: chat, text: 'Esse site não deixou eu ler o texto. Use o botão “Site original”.', reply_markup: { inline_keyboard: [[{ text: '🔗 Site original', url: i.url }]] } }); return; }
+  if (!ps.length) { await tg('sendMessage', { chat_id: chat, text: 'Esse site não deixou eu ler o texto. Use o botão “Site original”.', reply_markup: { inline_keyboard: [[{ text: '🔗 Site original', url: i.url }]] } }); await renovarMenu(chat); return; }
   let corpo = ps.join('\n\n').slice(0, 7000);
   const tit = (i.tituloPt || i.titulo);
   if (!ehPt(i)) { const partes = corpo.match(/[\s\S]{1,1800}(?:\s|$)/g) || []; const tr = await traduzirLote(partes.map(x => x.trim()).filter(Boolean)); corpo = tr.join('\n\n'); }
   UL[chat] = tit + '. ' + corpo;
-  await enviar(chat, `📖 <b>${esc(tit)}</b>\n${quem(i)}\n\n${porque(i)}\n${esc(corpo)}\n\n<i>Texto extraído da página${!ehPt(i) ? ' e traduzido' : ''}; confira sempre na fonte.</i>`);
-  await tg('sendMessage', { chat_id: chat, text: 'Continuar:', reply_markup: { inline_keyboard: [[{ text: '🎧 Ouvir', callback_data: 'aud:inv' }, { text: '🔗 Site original', url: i.url }], ...MENU] } });
+  await enviar(chat, `📖 <b>${esc(tit)}</b>\n${quem(i)}\n\n${porque(i)}\n${negrito(corpo, i.ter)}\n\n<i>Texto extraído da página${!ehPt(i) ? ' e traduzido' : ''}; confira sempre na fonte.</i>`);
+  await renovarMenu(chat, [{ text: '🎧 Ouvir', callback_data: 'aud:inv' }, { text: '🕵️ Investigar esta', callback_data: 'inv:' + i.id }], 'Continuar:');
 }
 
 async function sinais(chat) {
-  const l = S_.itens.filter(i => i.vm && i.t > agora() - 864e5).sort((a, b) => pontuacao(b) - pontuacao(a)).slice(0, 8); await titulosPt(l);
-  await tg('sendMessage', { chat_id: chat, parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: teclado(), text: l.length ? '🔴 <b>Sinais das últimas 24 h</b>\n\n' + l.map(i => `<a href="${esc(i.url)}">${esc(i.tituloPt || i.titulo)}</a>${i.tituloPt ? ' 🌐' : ''}\n    ${quem(i)}${i.ter.length ? ' · ↳ ' + esc(i.ter.slice(0, 3).join(', ')) : ''}`).join('\n') : 'Nenhum sinal 🔴 nas últimas 24 h.' });
+  const l = S_.itens.filter(i => i.vm && i.t > agora() - 864e5).sort((a, b) => pontuacao(b) - pontuacao(a)).slice(0, 5); await titulosPt(l);
+  if (!l.length) { await enviar(chat, 'Nenhum sinal 🔴 nas últimas 24 h.'); await renovarMenu(chat); return; }
+  numerar(chat, l); await enviar(chat, '🔴 <b>Sinais das últimas 24 h</b> — com o porquê:');
+  let n = 0; for (const i of l) { await cartao(chat, i, ++n); await espera(DRY ? 0 : 2500); }
+  await renovarMenu(chat);
 }
 
 async function resumoAudio(chat) {
@@ -291,21 +322,27 @@ async function resumoAudio(chat) {
   let texto = '';
   if (GEMINI) { try { texto = await gemini('Escreva em português simples, para ser lido em voz alta (máx. 12 frases), um resumo do que está acontecendo, citando que parecido não é confirmado. Notícias:\n' + top.map(i => '- ' + (i.tituloPt || i.titulo)).join('\n')); } catch {} }
   if (!texto) texto = 'Resumo das últimas horas. ' + top.map(i => (i.tituloPt || i.titulo)).join('. ') + '. Parecido não é confirmado; confira as fontes.';
-  await enviar(chat, '🎧 Gerando o áudio…'); await enviarAudio(chat, texto, '🎧 Resumo das últimas horas');
+  await enviar(chat, '🎧 Gerando o áudio…'); await enviarAudio(chat, texto, '🎧 Resumo das últimas horas'); await renovarMenu(chat);
 }
 
 // ---------------- o investigador ----------------
 async function gnBusca(q, hl, gl, ceid) {
   try { const r = await U.baixar(`https://news.google.com/rss/search?q=${encodeURIComponent(q)}&hl=${hl}&gl=${gl}&ceid=${ceid}`, { timeout: 12000 }); return U.parseFeed(U.decodificar(r.buf, r.tipo)).slice(0, 10).map(x => ({ titulo: x.titulo.replace(/\s+-\s+[^-]+$/, ''), url: x.link, data: x.data, fonte: x.fonteNome || (/\s-\s([^-]+)$/.exec(x.titulo) || [])[1] || 'Google News', i: hl.startsWith('pt') ? 'pt' : 'en' })); } catch { return []; }
 }
-async function investigar(chat, tema) {
-  await enviar(chat, `🕵️ Investigando <b>${esc(tema)}</b>… juntando as peças (uns 30 s)`);
+async function investigarItem(chat, id) {
+  const i = S_.itens.find(x => x.id === id);
+  if (!i) { await enviar(chat, 'Essa matéria já saiu da memória (7 dias). Mande o tema com /investigar palavra.'); return; }
+  const q = U.tokens(i.titulo).sort((a, b) => b.length - a.length).slice(0, 5).join(' ');
+  await investigar(chat, q, i);
+}
+async function investigar(chat, tema, origem) {
+  await enviar(chat, origem ? `🕵️ Investigando a matéria: <i>${esc((origem.tituloPt || origem.titulo).slice(0, 140))}</i>\njuntando as peças (uns 30 s)` : `🕵️ Investigando <b>${esc(tema)}</b>… juntando as peças (uns 30 s)`);
   const q = U.tokens(tema);
-  const local = S_.itens.filter(i => { const t = ' ' + U.norm(i.titulo + ' ' + i.resumo) + ' '; return q.length && q.every(w => t.includes(' ' + w)); }).map(i => ({ titulo: i.titulo, url: i.url, data: new Date(i.t).toISOString(), fonte: i.fontes.join(', '), n: i.n, i: i.i || 'pt' }));
+  const local = S_.itens.filter(i => { const t = ' ' + U.norm(i.titulo + ' ' + i.resumo) + ' '; return q.length && q.filter(w => t.includes(' ' + w)).length >= (origem ? Math.min(3, q.length) : q.length); }).map(i => ({ titulo: i.titulo, url: i.url, data: new Date(i.t).toISOString(), fonte: i.fontes.join(', '), n: i.n, i: i.i || 'pt' }));
   const [pt, en] = await Promise.all([gnBusca(tema, 'pt-BR', 'BR', 'BR:pt-419'), gnBusca(tema, 'en-US', 'US', 'US:en')]);
   const vistos = new Set(); const todos = [];
   for (const x of [...local, ...pt, ...en]) { const k = U.norm(x.titulo).slice(0, 45); if (vistos.has(k)) continue; vistos.add(k); todos.push(x); }
-  if (!todos.length) { await tg('sendMessage', { chat_id: chat, text: `🕵️ Nada encontrado sobre “${esc(tema)}”. Não vou inventar: sem prova, sem conclusão.`, reply_markup: teclado() }); return; }
+  if (!todos.length) { await enviar(chat, `🕵️ Nada encontrado sobre “${esc(tema)}”. Não vou inventar: sem prova, sem conclusão.`); await renovarMenu(chat); return; }
   todos.sort((a, b) => (b.data || '').localeCompare(a.data || ''));
   const base = todos.slice(0, 14);
   const trad = await traduzirLote(base.map(x => x.titulo)); base.forEach((x, k) => { x.pt = x.i === 'pt' ? x.titulo : trad[k]; });
@@ -320,35 +357,38 @@ async function investigar(chat, tema) {
   if (!analise) analise = `O CASO\nEncontrei ${todos.length} matérias sobre “${tema}” em ${fontes.size} fontes${comEn ? `, ${comEn} em outro idioma (traduzidas)` : ''}, de ${(datas[0] || '').slice(0, 10)} a ${(datas[datas.length - 1] || '').slice(0, 10)}.\n\nO QUE SE REPETE\n${termos.length ? termos.join(', ') : 'nenhum termo se repete em 2+ matérias'}\n\nSINAL ou FATO?\n${fontes.size >= 3 ? 'Várias fontes diferentes falam disso: é um SINAL (repetição), ainda não prova.' : 'Poucas fontes: trate como FATO ÚNICO a confirmar.'}\n\nHIPÓTESE\n(sem IA ligada não faço interpretação — para a análise completa, crie o secret GEMINI_API_KEY)\n\nCOMO CONFERIR\n1) abra 2 links abaixo de fontes diferentes; 2) procure o documento original (órgão oficial); 3) veja se a data da primeira matéria é anterior às demais.`;
   UL[chat] = analise;
   const links = base.slice(0, 8).map(x => `• <a href="${esc(x.url)}">${esc(x.pt)}</a> <i>(${esc(String(x.fonte).slice(0, 40))}${x.data ? ' · ' + dataBR(Date.parse(x.data)) : ''})</i>`).join('\n');
-  await enviar(chat, `🕵️ <b>Investigação: ${esc(tema)}</b>\n\n${esc(analise)}\n\n<b>Provas (links originais):</b>\n${links}`);
-  await tg('sendMessage', { chat_id: chat, text: 'O que quer fazer agora?', reply_markup: { inline_keyboard: [[{ text: '🎧 Ouvir esta investigação', callback_data: 'aud:inv' }], ...MENU] } });
+  await enviar(chat, `🕵️ <b>Investigação: ${esc(origem ? (origem.tituloPt || origem.titulo).slice(0, 90) : tema)}</b>\n\n${formatarAnalise(analise, [...q, ...termos.map(t => t.split(' ')[0])])}\n\n<b>Provas (links originais):</b>\n${links}`);
+  await renovarMenu(chat, [{ text: '🎧 Ouvir esta investigação', callback_data: 'aud:inv' }], 'O que quer fazer agora?');
 }
 
 // ---------------- comandos e botões do Telegram ----------------
 const UL = {}; let ESPERA = null; let S_ = null;
 async function tratarTexto(chat, texto) {
   const [cmd0, ...resto] = texto.trim().split(/\s+/); const cmd = cmd0.toLowerCase().replace(/@\w+$/, ''); const arg = resto.join(' ').trim();
+  const mm = /^#(\d+)\s*(.*)$/.exec(texto.trim()) || (cmd === '/investigar' && /^#(\d+)$/.exec(arg) ? [0, arg.slice(1), ''] : null);
+  if (mm) { const id = (M.num[chat] || [])[Number(mm[1]) - 1]; if (!id) { await enviar(chat, 'Não achei esse número. Peça uma lista (🆕 ou 🔴) e use #1, #2…'); return; } if (/^(ler|abrir|texto)/i.test(mm[2])) await lerAqui(chat, id); else await investigarItem(chat, id); return; }
   if (cmd === '/hoje') await ultimas(chat, 24);
-  else if (cmd === '/menu') await tg('sendMessage', { chat_id: chat, text: '📋 Escolha:', reply_markup: teclado() });
+  else if (cmd === '/menu') await renovarMenu(chat, null, '📋 Escolha:');
   else if (cmd === '/investigar') { if (arg) await investigar(chat, arg); else { ESPERA = chat; await enviar(chat, '🕵️ Qual tema investigar? Escreva a palavra na próxima mensagem.'); } }
   else if (cmd === '/audio') await resumoAudio(chat);
   else if (cmd === '/busca') {
     if (!arg) { await enviar(chat, 'Use: /busca palavra'); return; }
     const q = U.tokens(arg); const ach = S_.itens.filter(i => { const t = ' ' + U.norm(i.titulo + ' ' + i.resumo) + ' '; return q.every(w => t.includes(' ' + w)); }).sort((a, b) => b.t - a.t).slice(0, 10); await titulosPt(ach);
-    await enviar(chat, ach.length ? `🔎 <b>${esc(arg)}</b> (${ach.length})\n\n` + ach.map(i => `${selo(i)}<a href="${esc(i.url)}">${esc(i.tituloPt || i.titulo)}</a>\n    ${quem(i)}`).join('\n') : `Nada encontrado para “${esc(arg)}” nos últimos ${DIAS} dias. Tente /investigar ${esc(arg)} (busca ao vivo).`);
+    numerar(chat, ach); await enviar(chat, ach.length ? `🔎 <b>${esc(arg)}</b> (${ach.length}) — escreva “#2” para investigar\n\n` + ach.map((i, k) => `<b>#${k + 1}</b> ${selo(i)}<a href="${esc(i.url)}">${esc(i.tituloPt || i.titulo)}</a>\n    ${quem(i)}`).join('\n') : `Nada encontrado para “${esc(arg)}” nos últimos ${DIAS} dias. Tente /investigar ${esc(arg)} (busca ao vivo).`); await renovarMenu(chat);
   }
   else if (cmd === '/vigiar') { if (arg && !C.vigiar.includes(arg)) C.vigiar.push(arg); await enviar(chat, `🔔 Vigiando: ${esc(C.vigiar.join(', ') || '—')}\n(avisa no máx. 1×/hora por palavra)`); }
   else if (cmd === '/parar') { C.vigiar = C.vigiar.filter(p => U.norm(p) !== U.norm(arg)); await enviar(chat, `Vigiando: ${esc(C.vigiar.join(', ') || '—')}`); }
   else if (cmd === '/lista') await enviar(chat, `🔔 Vigiando: ${esc(C.vigiar.join(', ') || 'nada ainda')}`);
   else if (cmd === '/resumo') await resumoDoDia(S_, true);
   else if (cmd === '/status') await enviar(chat, `✅ ${S_.itens.length} notícias guardadas (${DIAS} dias)\nÚltima varredura: ${S_.ultimaVarredura ? new Date(S_.ultimaVarredura).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : 'nunca'}\nIA: ${GEMINI ? 'ligada' : 'desligada (sem GEMINI_API_KEY)'}\nÁudio: edge-tts · Tradução: ${GEMINI ? 'Gemini' : 'Google grátis'}`);
-  else if (cmd === '/ajuda' || cmd === '/start') await tg('sendMessage', { chat_id: chat, parse_mode: 'HTML', text: '<b>Painel de botões</b> — toque abaixo.\n\nTambém: /investigar tema · /busca palavra · /vigiar palavra · /parar palavra · /audio · /resumo · /status\n\n<i>FATO, SINAL e HIPÓTESE sempre separados; parecido não é confirmado.</i>', reply_markup: teclado() });
+  else if (cmd === '/ajuda' || cmd === '/start') await renovarMenu(chat, null, '<b>Painel de botões</b> — toque abaixo. Escreva “#2” para investigar a matéria 2 da última lista.\n\nTambém: /investigar tema · /busca palavra · /vigiar palavra · /parar palavra · /audio · /resumo · /status\n\n<i>FATO, SINAL e HIPÓTESE sempre separados; parecido não é confirmado.</i>');
   else if (!cmd.startsWith('/') && ESPERA === chat) { ESPERA = null; await investigar(chat, texto.trim()); }
 }
 async function tratarBotao(q) {
   const chat = q.message.chat.id; const d = q.data || '';
   await tg('answerCallbackQuery', { callback_query_id: q.id });
-  if (d.startsWith('ult:')) await ultimas(chat, Number(d.slice(4)) || 24, q.message.message_id);
+  if (d.startsWith('ult:')) { const [, h, o] = d.split(':'); await ultimas(chat, Number(h) || 24, Number(o) || 0); }
+  else if (d.startsWith('inv:')) await investigarItem(chat, d.slice(4));
   else if (d.startsWith('ler:')) await lerAqui(chat, d.slice(4));
   else if (d === 'sin') await sinais(chat);
   else if (d === 'agora') await buscarAgora(chat);
@@ -357,7 +397,7 @@ async function tratarBotao(q) {
   else if (d === 'inv') { ESPERA = chat; await enviar(chat, '🕵️ Qual tema investigar? Escreva a palavra na próxima mensagem (ex.: maçonaria, Drex, OMS).'); }
 }
 async function comandos(S) {
-  S_ = S; const minutos = Number(process.env.LOOP_MIN || 0); const fim = agora() + minutos * 6e4; let ultPull = agora();
+  S_ = S; carregarMenu(); const minutos = Number(process.env.LOOP_MIN || 0); const fim = agora() + minutos * 6e4; let ultPull = agora();
   do {
     const r = await tg('getUpdates', { offset: C.offset, timeout: minutos && !DRY ? 25 : 0, allowed_updates: ['message', 'callback_query'] });
     for (const u of r.result || []) {
@@ -375,7 +415,7 @@ async function comandos(S) {
 // ---------------- principal ----------------
 (async () => {
   const modo = process.argv[2] || 'scan';
-  const S = carregar(); carregarCmd(S);
+  const S = carregar(); carregarCmd(S); carregarMenu();
   if (modo === 'scan') { await varrer(S); await alertas(S); if (new Date().getUTCHours() >= 11) await resumoDoDia(S, false); }
   else if (modo === 'comandos') { await comandos(S); salvarCmd(); return; }
   else if (modo === 'resumo') await resumoDoDia(S, true);
