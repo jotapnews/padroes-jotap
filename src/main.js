@@ -42,6 +42,15 @@ const MENU_F = path.join(DIR, 'menu.json');
 let M = { menu: {}, num: {} };
 function carregarMenu() { M = Object.assign({ menu: {}, num: {} }, lerJson(MENU_F, {})); }
 function salvarMenu() { if (DRY) return; fs.mkdirSync(DIR, { recursive: true }); fs.writeFileSync(MENU_F, JSON.stringify(M)); }
+const FILA_F = path.join(DIR, 'fila.json');
+const FILA = {};   // chat -> itens achados e ainda não enviados (sobrevive entre as rodadas do GitHub)
+function carregarFila(S) {
+  const j = lerJson(FILA_F, {}); const corte = agora() - 3 * 864e5;
+  for (const [chat, l] of Object.entries(j)) { FILA[chat] = (l || []).filter(i => i.t > corte); }
+  if (S) for (const l of Object.values(FILA)) for (const i of l) { if (!S.itens.some(x => x.id === i.id)) { Object.defineProperty(i, '_s', { value: new Set(U.tokens(i.titulo)), enumerable: false, writable: true }); S.itens.push(i); } S.vistos[i.id] = i.t; }
+}
+function salvarFila() { if (DRY) return; fs.mkdirSync(DIR, { recursive: true }); const o = {}; for (const [c, l] of Object.entries(FILA)) if (l.length) o[c] = l; fs.writeFileSync(FILA_F, JSON.stringify(o)); }
+const idsNaFila = () => new Set(Object.values(FILA).flat().map(i => i.id));
 let C = { offset: 0, vigiar: [] };
 function carregarCmd(S) { C = Object.assign({ offset: 0, vigiar: [] }, lerJson(CMD, {})); if (!C.offset && S.offset) C.offset = S.offset; if (!C.vigiar.length && S.vigiar && S.vigiar.length) C.vigiar = S.vigiar; }
 function salvarCmd() { if (DRY) return; fs.mkdirSync(DIR, { recursive: true }); fs.writeFileSync(CMD, JSON.stringify(C)); }
@@ -118,7 +127,6 @@ const selo = i => (i.vm ? '🔴 ' : '') + (i.n > 1 ? `[${i.n} sites] ` : '');
 function nomeTemas(i) { return i.tem.map(id => porId[id] ? porId[id].pt : '').filter(Boolean).join(', '); }
 
 const LOTE = 30;   // matérias por clique
-const FILA = {};
 const espera = ms => new Promise(r => setTimeout(r, ms));
 const RUIM = /whatsapp|logo|icon|sprite|avatar|placeholder|pixel|\.svg|\.gif/i;
 async function fotoDe(i) {
@@ -164,7 +172,7 @@ function marcarEnviado(i) { i.alertado = true; C.enviados = C.enviados || []; if
 
 async function alertas(S) {
   if (!CHAT) return;
-  const jaEnv = new Set(C.enviados || []);
+  const jaEnv = new Set([...(C.enviados || []), ...idsNaFila()]);
   const novos = S.itens.filter(i => !i.alertado && !jaEnv.has(i.id) && i.t > agora() - 864e5);
   const sinais = novos.filter(i => i.vm).sort((a, b) => (b.forte + b.n) - (a.forte + a.n)).slice(0, 6);
   const resto = novos.filter(i => !i.vm).sort((a, b) => (b.n * 2 + (b.img ? 1 : 0)) - (a.n * 2 + (a.img ? 1 : 0))).slice(0, MAX_ALERTAS - sinais.length);
@@ -325,13 +333,14 @@ async function buscarAgora(chat) {
   const fontes = lerJson(path.join(DIR, 'fontes.json'), []);
   const novos = []; const fila = fontes.slice();
   await Promise.all(Array.from({ length: 20 }, async () => { for (let f; (f = fila.pop());) { try { for (const it of (await lerFonte(f)).slice(0, 20)) { const n = ingerir(S_, f, it); if (n) novos.push(n); } } catch {} } }));
-  FILA[chat] = (FILA[chat] || []).filter(i => !i.alertado).concat(novos).sort((a, b) => pontuacao(b) - pontuacao(a));
+  FILA[chat] = (FILA[chat] || []).filter(i => !jaEnviado(i)).concat(novos).sort((a, b) => pontuacao(b) - pontuacao(a)); salvarFila();
   if (!FILA[chat].length) { await enviar(chat, 'Nada novo nas fontes agora — tudo o que apareceu já foi mostrado.'); await renovarMenu(chat); return; }
-  await enviar(chat, `🔎 <b>${novos.length} matérias novas</b> acabaram de ser achadas · ${FILA[chat].length} na fila`);
+  await enviar(chat, `🔎 <b>${novos.length} matérias novas</b> achadas agora · <b>${FILA[chat].length} na fila</b> — vou mandando de ${LOTE} em ${LOTE} até acabar o ciclo`);
   await enviarLote(chat);
 }
 async function enviarLote(chat) {
-  const lote = (FILA[chat] || []).splice(0, LOTE);
+  FILA[chat] = (FILA[chat] || []).filter(i => !jaEnviado(i));   // nunca repete o que já foi enviado
+  const lote = FILA[chat].splice(0, LOTE); salvarFila();
   if (!lote.length) { await enviar(chat, 'A fila acabou. Toque em 🔎 Buscar novas agora para ler as fontes de novo.'); await renovarMenu(chat); return; }
   numerar(chat, lote);
   await enviar(chat, `📦 <b>Lote de ${lote.length}</b> — escreva “#2” ou toque em 🕵️ para investigar`);
@@ -430,7 +439,7 @@ async function tratarBotao(q) {
   else if (d === 'inv') { ESPERA = chat; await enviar(chat, '🕵️ Qual tema investigar? Escreva a palavra na próxima mensagem (ex.: maçonaria, Drex, OMS).'); }
 }
 async function comandos(S) {
-  S_ = S; carregarMenu(); const minutos = Number(process.env.LOOP_MIN || 0); const fim = agora() + minutos * 6e4; let ultPull = agora();
+  S_ = S; carregarMenu(); carregarFila(S_); const minutos = Number(process.env.LOOP_MIN || 0); const fim = agora() + minutos * 6e4; let ultPull = agora();
   do {
     const r = await tg('getUpdates', { offset: C.offset, timeout: minutos && !DRY ? 25 : 0, allowed_updates: ['message', 'callback_query'] });
     for (const u of r.result || []) {
@@ -448,7 +457,7 @@ async function comandos(S) {
 // ---------------- principal ----------------
 (async () => {
   const modo = process.argv[2] || 'scan';
-  const S = carregar(); carregarCmd(S); carregarMenu();
+  const S = carregar(); carregarCmd(S); carregarMenu(); carregarFila(modo === 'scan' ? null : null);
   if (modo === 'scan') { await varrer(S); await alertas(S); if (new Date().getUTCHours() >= 11) await resumoDoDia(S, false); }
   else if (modo === 'comandos') { await comandos(S); salvarCmd(); return; }
   else if (modo === 'resumo') await resumoDoDia(S, true);
