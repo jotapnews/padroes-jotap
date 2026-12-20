@@ -6,6 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const U = require('./util');
 const { etiquetar, porId } = require('./temas');
+const B = require('./busca');
 
 const DIR = path.join(__dirname, '..', 'data');
 const ESTADO = path.join(DIR, 'state.json');
@@ -421,6 +422,45 @@ async function investigar(chat, tema, origem) {
   await renovarMenu(chat, [{ text: '🎧 Ouvir esta investigação', callback_data: 'aud:inv' }], 'O que quer fazer agora?');
 }
 
+// ---------------- perguntas por áudio ou texto: ouve, pesquisa na web, responde com fontes ----------------
+async function transcrever(m) {
+  const key = process.env.GROQ_API_KEY; if (!key) throw new Error('falta o secret GROQ_API_KEY (transcrição de áudio)');
+  const fid = (m.voice || m.audio || m.video_note).file_id;
+  const r = await tg('getFile', { file_id: fid }); const fp = r.result && r.result.file_path; if (!fp) throw new Error('o Telegram não entregou o arquivo de áudio');
+  const buf = Buffer.from(await (await fetch(`https://api.telegram.org/file/bot${TOKEN}/${fp}`, { signal: AbortSignal.timeout(30000) })).arrayBuffer());
+  const f = new FormData(); f.append('file', new Blob([buf], { type: 'audio/ogg' }), 'audio.ogg'); f.append('model', 'whisper-large-v3-turbo'); f.append('language', 'pt'); f.append('response_format', 'json'); f.append('temperature', '0');
+  const j = await (await fetch('https://api.groq.com/openai/v1/audio/transcriptions', { method: 'POST', headers: { authorization: 'Bearer ' + key }, body: f, signal: AbortSignal.timeout(60000) })).json();
+  if (!j.text) throw new Error((j.error && j.error.message) || 'não consegui transcrever');
+  return j.text.trim();
+}
+function detId(q) { C.dets = C.dets || {}; const id = agora().toString(36); C.dets[id] = q; const k = Object.keys(C.dets); if (k.length > 20) delete C.dets[k[0]]; return id; }
+const ehPergunta = (chat, t) => /\?\s*$/.test(t) || /^(quant[oa]s?|qual|quais|quem|quando|onde|como|por ?qu[eê]|o que|que |existe|[eé] verdade|pesquis)/i.test(t.trim()) || ((C.conv || {})[chat] || []).some(h => agora() - h.t < 20 * 6e4);
+async function perguntar(chat, pergunta, porAudio) {
+  C.conv = C.conv || {}; const hist = (C.conv[chat] || []).filter(h => agora() - h.t < 6 * 36e5).slice(-4);
+  await tg('sendChatAction', { chat_id: chat, action: 'typing' });
+  let consulta = pergunta;
+  if (hist.length || pergunta.length > 90) { try { const r = await gemini(`Transforme a pergunta numa consulta curta de buscador (máx. 10 palavras, sem aspas), considerando a conversa. Responda SÓ a consulta.\nConversa: ${hist.map(h => 'P: ' + h.q + ' | R: ' + h.a.slice(0, 120)).join(' || ') || '(nenhuma)'}\nPergunta: ${pergunta}`); consulta = (r.split('\n')[0] || '').replace(/["“”]/g, '').trim().slice(0, 120) || pergunta; } catch {} }
+  const res = await B.buscar(consulta, 6);
+  if (!res.length) { await enviar(chat, '🔎 Os buscadores não responderam agora. Tente de novo em instantes.'); return; }
+  const paginas = await Promise.all(res.slice(0, 4).map(r => B.lerPagina(r.url)));
+  const fontes = res.map((r, i) => ({ ...r, n: i + 1, texto: paginas[i] || '' }));
+  const contexto = fontes.map(f => `[${f.n}] ${f.titulo}\n${f.url}\nTrecho: ${f.trecho}\n${f.texto ? 'Texto: ' + f.texto : ''}`).join('\n\n');
+  const hoje = new Date(agora() - 3 * 36e5).toISOString().slice(0, 10);
+  let resp = '';
+  try { resp = await gemini(`Você é um assistente de pesquisa. Hoje é ${hoje}. Responda em português do Brasil, direto e objetivo (até 8 frases), à PERGUNTA, usando SOMENTE as FONTES abaixo. Cite as fontes no texto como [1], [2]. Dê números com o ano/data da fonte. Se as fontes divergirem, mostre os dois valores e a fonte de cada. Se as fontes não trazem a resposta, diga exatamente “Não encontrei isso nas fontes pesquisadas” e sugira o que buscar. NÃO invente nada.\n\nCONVERSA ANTERIOR: ${hist.map(h => 'P: ' + h.q + ' | R: ' + h.a.slice(0, 200)).join(' || ') || '(nenhuma)'}\n\nPERGUNTA: ${pergunta}\n\nFONTES:\n${contexto}`); } catch (e) { console.error('resposta IA:', String(e.message).slice(0, 150)); }
+  if (!resp) resp = 'A IA não respondeu agora, então aqui vão os trechos mais relevantes que achei:\n' + fontes.slice(0, 4).map(f => `[${f.n}] ${f.trecho || f.titulo}`).join('\n');
+  const citadas = [...new Set([...resp.matchAll(/\[(\d+)\]/g)].map(m => Number(m[1])))].filter(n => fontes[n - 1]); const usar = (citadas.length ? citadas : [1, 2, 3]).map(n => fontes[n - 1]).filter(Boolean);
+  const ouvir = resp.replace(/\[\d+\]/g, '').replace(/\s+/g, ' ').trim(); UL[chat] = ouvir;
+  const texto = `${porAudio ? '🎙 <b>Entendi:</b> “' + esc(pergunta) + '”\n\n' : ''}${negrito(resp, [])}\n\n<b>🔗 Fontes:</b>\n${usar.map(f => `[${f.n}] <a href="${esc(f.url)}">${esc(f.titulo.slice(0, 90))}</a>`).join('\n')}\n<i>Pesquisa: “${esc(consulta)}” · confira sempre nas fontes.</i>`;
+  await tg('sendMessage', { chat_id: chat, text: texto.slice(0, 4000), parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: { inline_keyboard: [[{ text: '🎧 Ouvir a resposta', callback_data: 'aud:inv' }, { text: '🔎 Detalhar', callback_data: 'det:' + detId(pergunta) }]] } });
+  C.conv[chat] = [...(C.conv[chat] || []), { q: pergunta, a: ouvir.slice(0, 600), t: agora() }].slice(-6);
+  if (porAudio) await enviarAudio(chat, ouvir, '🎧 Resposta');
+}
+async function tratarVoz(chat, m) {
+  try { await tg('sendChatAction', { chat_id: chat, action: 'typing' }); const t = await transcrever(m); if (!t) { await enviar(chat, '🎙 Não entendi o áudio. Pode repetir?'); return; } await perguntar(chat, t, true); }
+  catch (e) { console.error('voz:', e.message); await enviar(chat, '🎙 Não consegui processar o áudio: ' + esc(e.message)); }
+}
+
 // ---------------- comandos e botões do Telegram ----------------
 const UL = {}; let ESPERA = null; let S_ = null;
 async function tratarTexto(chat, texto) {
@@ -431,6 +471,7 @@ async function tratarTexto(chat, texto) {
   else if (cmd === '/menu') await renovarMenu(chat, null, '📋 Escolha:');
   else if (cmd === '/investigar') { if (arg) await investigar(chat, arg); else { ESPERA = chat; await enviar(chat, '🕵️ Qual tema investigar? Escreva a palavra na próxima mensagem.'); } }
   else if (cmd === '/audio') await resumoAudio(chat);
+  else if (cmd === '/p' || cmd === '/pergunta') { if (arg) await perguntar(chat, arg, false); else await enviar(chat, 'Escreva a pergunta depois do comando, ou mande um áudio. Ex.: /p quantas aeronaves existem registradas no Brasil?'); }
   else if (cmd === '/busca') {
     if (!arg) { await enviar(chat, 'Use: /busca palavra'); return; }
     const q = U.tokens(arg); const ach = S_.itens.filter(i => { const t = ' ' + U.norm(i.titulo + ' ' + i.resumo) + ' '; return q.every(w => t.includes(' ' + w)); }).sort((a, b) => b.t - a.t).slice(0, 10); await titulosPt(ach);
@@ -441,8 +482,9 @@ async function tratarTexto(chat, texto) {
   else if (cmd === '/lista') await enviar(chat, `🔔 Vigiando: ${esc(C.vigiar.join(', ') || 'nada ainda')}`);
   else if (cmd === '/resumo') await resumoDoDia(S_, true);
   else if (cmd === '/status') await enviar(chat, `✅ ${S_.itens.length} notícias guardadas (${DIAS} dias)\nÚltima varredura: ${S_.ultimaVarredura ? new Date(S_.ultimaVarredura).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : 'nunca'}\nIA: ${KEYED ? 'com chave grátis' : 'só as públicas (limitadas)'}${IA_ULTIMA ? ' · última: ' + IA_ULTIMA : ''}\nProvedores: ${PROV.map(p => (process.env[p.k] ? '✅' : (p.pub !== undefined ? '🌐' : '—')) + p.n).join(' ')}\nÁudio: edge-tts · Tradução: ${KEYED ? 'IA' : 'Google grátis'}`);
-  else if (cmd === '/ajuda' || cmd === '/start') await renovarMenu(chat, null, '<b>Painel de botões</b> — toque abaixo. Escreva “#2” para investigar a matéria 2 da última lista.\n\nTambém: /investigar tema · /busca palavra · /vigiar palavra · /parar palavra · /audio · /resumo · /status\n\n<i>FATO, SINAL e HIPÓTESE sempre separados; parecido não é confirmado.</i>');
+  else if (cmd === '/ajuda' || cmd === '/start') await renovarMenu(chat, null, '<b>Painel de botões</b> — toque abaixo. Escreva “#2” para investigar a matéria 2 da última lista.\n\n🎙 <b>Mande um ÁUDIO ou escreva uma pergunta</b> (termina com ?) — eu pesquiso na web e respondo com as fontes; pode continuar a conversa.\n\nTambém: /p pergunta · /investigar tema · /busca palavra · /vigiar palavra · /parar palavra · /audio · /resumo · /status\n\n<i>FATO, SINAL e HIPÓTESE sempre separados; parecido não é confirmado.</i>');
   else if (!cmd.startsWith('/') && ESPERA === chat) { ESPERA = null; await investigar(chat, texto.trim()); }
+  else if (!cmd.startsWith('/') && ehPergunta(chat, texto)) await perguntar(chat, texto.trim(), false);
 }
 async function tratarBotao(q) {
   const chat = q.message.chat.id; const d = q.data || '';
@@ -451,6 +493,7 @@ async function tratarBotao(q) {
   else if (d.startsWith('inv:')) await investigarItem(chat, d.slice(4));
   else if (d.startsWith('ler:')) await lerAqui(chat, d.slice(4));
   else if (d === 'mais') await enviarLote(chat);
+  else if (d.startsWith('det:')) { const q = (C.dets || {})[d.slice(4)]; if (!q) { await enviar(chat, 'Essa pergunta expirou. Faça de novo.'); return; } await perguntar(chat, 'Detalhe melhor, com mais números e fontes: ' + q, false); }
   else if (d === 'sin') await sinais(chat);
   else if (d === 'agora') await buscarAgora(chat);
   else if (d === 'aud') await resumoAudio(chat);
@@ -465,6 +508,7 @@ async function comandos(S) {
       C.offset = u.update_id + 1;
       try {
         if (u.callback_query) { if (!CHAT || String(u.callback_query.message.chat.id) === CHAT) await tratarBotao(u.callback_query); }
+        else if (u.message && (u.message.voice || u.message.audio || u.message.video_note) && (!CHAT || String(u.message.chat.id) === CHAT)) await tratarVoz(u.message.chat.id, u.message);
         else if (u.message && u.message.text && (!CHAT || String(u.message.chat.id) === CHAT)) await tratarTexto(u.message.chat.id, u.message.text);
       } catch (e) { console.error('erro no comando:', e.message); }
     }
