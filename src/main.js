@@ -86,7 +86,7 @@ function ingerir(S, fonte, it) {
   if (t < agora() - 3 * 864e5) return null;                       // só últimos 3 dias
   if (U.PROMO_TITULO.test(it.titulo)) return null;                 // sem venda/inscrição/cupom
   const url = U.canonUrl(it.link); const vk = U.id12(url); if (S.vistos[vk]) return null; S.vistos[vk] = t;
-  const resumo = U.limpaPromo(it.resumo || '').slice(0, 160);
+  const resumo = U.limpaPromo(it.resumo || '').slice(0, 500);
   const toks = U.tokens(it.titulo); if (toks.length < 3) return null;
   const sh = U.simhash(toks);
   // anti-repetição: mesma história de vários sites = 1 cartão
@@ -149,6 +149,25 @@ const CAB = /^[A-ZÁÉÍÓÚÂÊÔÃÕÇ0-9 ,()\/?\-]{4,40}$/;
 function formatarAnalise(txt, termos) {
   return String(txt).split('\n').map(l => { const k = l.trim(); if (CAB.test(k)) return '<b>' + esc(k) + '</b>'; return negrito(l, termos).replace(/(FATO)/g, '✅ <b>$1</b>').replace(/(SINAL)/g, '🟠 <b>$1</b>').replace(/(HIPÓTESE)/g, '💭 <b>$1</b>'); }).join('\n');
 }
+// resumo de verdade: frases COMPLETAS (nunca cortadas no meio); a IA resume e traduz em lote, sem IA pega as primeiras frases inteiras
+function fraseCompleta(t, max = 240) {
+  const fr = String(t || '').replace(/\s+/g, ' ').trim().split(/(?<=[.!?…])\s+/).filter(Boolean); let out = '';
+  for (const f of fr) { if ((out + ' ' + f).trim().length > max) break; out = (out + ' ' + f).trim(); }
+  if (out) return out;
+  const x = fr[0] || ''; if (x.length <= max) return x;
+  const cut = x.lastIndexOf(' ', max - 1); return x.slice(0, cut > 40 ? cut : max).replace(/[,;:\s]+$/, '') + '…';
+}
+async function resumirLote(itens) {
+  const alvo = itens.filter(i => !i.res && (i.resumo || '').length > 20);
+  for (let k = 0; k < alvo.length; k += 15) {
+    const grupo = alvo.slice(k, k + 15);
+    try {
+      const r = await gemini('Resuma cada notícia abaixo em 1 ou 2 FRASES COMPLETAS em português do Brasil (máximo 230 caracteres), dizendo o que aconteceu. Nunca corte uma frase no meio. Não invente nada que não esteja no texto. Se estiver em outro idioma, traduza. Responda UMA linha por notícia, no formato "N|resumo", sem mais nada.\n\n' + grupo.map((i, n) => `${n + 1}|${i.titulo} — ${i.resumo}`).join('\n'));
+      for (const l of r.split('\n')) { const m = /^\s*(\d+)\s*[|:.)\-]\s*(.+)$/.exec(l); if (m && grupo[m[1] - 1]) { const t = m[2].trim(); if (t.length > 20 && /[.!?…"”)]$/.test(t)) grupo[m[1] - 1].res = t.slice(0, 320); } }
+    } catch (e) { console.error('resumo IA:', String(e.message).slice(0, 120)); }
+  }
+  for (const i of itens) if (!i.res) i.res = fraseCompleta(i.resumo, 240);
+}
 const dataBR = t => { const d = new Date(t - 3 * 36e5).toISOString(); return d.slice(8, 10) + '/' + d.slice(5, 7) + ' ' + d.slice(11, 16); };
 const quem = i => `<i>📅 ${dataBR(i.t)} · ${esc(i.fontes[0])}${i.n > 1 ? ' +' + (i.n - 1) + ' sites' : ''}</i>`;
 function porque(i) {
@@ -160,7 +179,7 @@ function porque(i) {
 async function cartao(chat, i, n) {
   if (!ehPt(i) && !i.tituloPt) await titulosPt([i]);
   const tit = i.tituloPt || i.titulo;
-  const legenda = `${n ? '<b>#' + n + '</b> ' : ''}${i.vm ? '🔴 ' : ''}${i.n > 1 ? `[${i.n} sites] ` : ''}${negrito(tit, i.ter)}${i.tituloPt ? ' 🌐' : ''}\n${i.tituloPt ? '<i>' + esc(i.titulo.slice(0, 120)) + '</i>\n' : ''}${porque(i)}${ehPt(i) && i.resumo ? negrito(i.resumo.slice(0, 200), i.ter) + '\n' : ''}${nomeTemas(i) && !i.vm ? '🏷 ' + esc(nomeTemas(i)) + '\n' : ''}${quem(i)}`.slice(0, 1000);
+  const legenda = `${n ? '<b>#' + n + '</b> ' : ''}${i.vm ? '🔴 ' : ''}${i.n > 1 ? `[${i.n} sites] ` : ''}${negrito(tit, i.ter)}${i.tituloPt ? ' 🌐' : ''}\n${i.tituloPt ? '<i>' + esc(i.titulo.slice(0, 120)) + '</i>\n' : ''}${porque(i)}${(i.res || i.resumo) ? negrito(i.res || fraseCompleta(i.resumo, 240), i.ter) + '\n' : ''}${nomeTemas(i) && !i.vm ? '🏷 ' + esc(nomeTemas(i)) + '\n' : ''}${quem(i)}`.slice(0, 1000);
   const botoes = { inline_keyboard: [[{ text: '📖 Ler aqui', callback_data: 'ler:' + i.id }, { text: '🕵️ Investigar', callback_data: 'inv:' + i.id }], [{ text: '🔗 Site original', url: i.url }]] };
   marcarEnviado(i);
   const foto = await fotoDe(i);
@@ -322,7 +341,7 @@ async function ultimas(chat, H) {
   const l = todas.filter(i => !jaEnviado(i)).sort((a, b) => pontuacao(b) - pontuacao(a));   // nunca repete o que já foi enviado
   const lote = l.slice(0, LOTE);
   if (!lote.length) { await enviar(chat, `Nas últimas ${H}h há ${todas.length} notícias, mas todas já foram enviadas aqui. Toque em 🔎 Buscar novas agora ou escolha um período maior.`); await renovarMenu(chat); return; }
-  numerar(chat, lote);
+  await resumirLote(lote); numerar(chat, lote);
   await enviar(chat, `🆕 <b>Últimas ${H}h</b> — ${l.length} ainda não enviadas (${l.filter(i => i.vm).length} 🔴) · ${hhmm()}\n<i>Toque em 🕵️ ou escreva “#2” para investigar.</i>`);
   let n = 0; for (const i of lote) { await cartao(chat, i, ++n); await espera(DRY ? 0 : 3000); }
   await renovarMenu(chat, l.length > LOTE ? [{ text: `➕ Mais ${Math.min(LOTE, l.length - LOTE)} (restam ${l.length - LOTE})`, callback_data: 'ult:' + H }] : null);
@@ -342,7 +361,7 @@ async function enviarLote(chat) {
   FILA[chat] = (FILA[chat] || []).filter(i => !jaEnviado(i));   // nunca repete o que já foi enviado
   const lote = FILA[chat].splice(0, LOTE); salvarFila();
   if (!lote.length) { await enviar(chat, 'A fila acabou. Toque em 🔎 Buscar novas agora para ler as fontes de novo.'); await renovarMenu(chat); return; }
-  numerar(chat, lote);
+  await resumirLote(lote); numerar(chat, lote);
   await enviar(chat, `📦 <b>Lote de ${lote.length}</b> — escreva “#2” ou toque em 🕵️ para investigar`);
   let n = 0; for (const i of lote) { await cartao(chat, i, ++n); await espera(DRY ? 0 : 3000); }
   const resta = FILA[chat].length;
@@ -352,7 +371,7 @@ async function enviarLote(chat) {
 async function sinais(chat) {
   const l = S_.itens.filter(i => i.vm && i.t > agora() - 864e5 && !jaEnviado(i)).sort((a, b) => pontuacao(b) - pontuacao(a)).slice(0, LOTE); await titulosPt(l);
   if (!l.length) { await enviar(chat, 'Nenhum sinal 🔴 novo: os das últimas 24 h já foram enviados.'); await renovarMenu(chat); return; }
-  numerar(chat, l); await enviar(chat, '🔴 <b>Sinais das últimas 24 h</b> — com o porquê:');
+  await resumirLote(l); numerar(chat, l); await enviar(chat, '🔴 <b>Sinais das últimas 24 h</b> — com o porquê:');
   let n = 0; for (const i of l) { await cartao(chat, i, ++n); await espera(DRY ? 0 : 2500); }
   await renovarMenu(chat);
 }
