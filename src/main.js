@@ -120,14 +120,21 @@ async function fotoDe(i) {
 }
 const dataBR = t => { const d = new Date(t - 3 * 36e5).toISOString(); return d.slice(8, 10) + '/' + d.slice(5, 7) + ' ' + d.slice(11, 16); };
 const quem = i => `<i>📅 ${dataBR(i.t)} · ${esc(i.fontes[0])}${i.n > 1 ? ' +' + (i.n - 1) + ' sites' : ''}</i>`;
+function porque(i) {
+  if (!i.vm) return '';
+  const t = i.tem.map(id => porId[id]).filter(Boolean)[0];
+  const termos = i.ter.slice(0, 4).join(', ');
+  return `🔴 <b>CONSPIRACIONAL — por quê:</b> ${termos ? 'cita ' + esc(termos) : 'aparece junto de temas globais'}${t ? ` · tema: ${esc(t.pt)}${t.linha ? ' — ' + esc(String(t.linha).slice(0, 130)) : ''}` : ''}${i.gl ? ' · ligado a ' + esc(i.gl) : ''}. <i>Parecido não é confirmado.</i>\n`;
+}
 async function cartao(chat, i) {
   if (!ehPt(i) && !i.tituloPt) await titulosPt([i]);
   const tit = i.tituloPt || i.titulo;
-  const legenda = `${selo(i)}<b>${esc(tit)}</b>${i.tituloPt ? ' 🌐' : ''}\n${i.tituloPt ? '<i>' + esc(i.titulo.slice(0, 120)) + '</i>\n' : ''}${ehPt(i) && i.resumo ? esc(i.resumo.slice(0, 200)) + '\n' : ''}${i.ter.length ? '↳ ' + esc(i.ter.slice(0, 4).join(', ')) + '\n' : ''}${nomeTemas(i) ? '🏷 ' + esc(nomeTemas(i)) + '\n' : ''}${quem(i)}\n🔗 <a href="${esc(i.url)}">abrir a matéria</a>`.slice(0, 1000);
+  const legenda = `${i.vm ? '🔴 ' : ''}${i.n > 1 ? `[${i.n} sites] ` : ''}<b>${esc(tit)}</b>${i.tituloPt ? ' 🌐' : ''}\n${i.tituloPt ? '<i>' + esc(i.titulo.slice(0, 120)) + '</i>\n' : ''}${porque(i)}${!i.vm && ehPt(i) && i.resumo ? esc(i.resumo.slice(0, 200)) + '\n' : ''}${nomeTemas(i) && !i.vm ? '🏷 ' + esc(nomeTemas(i)) + '\n' : ''}${quem(i)}`.slice(0, 1000);
+  const botoes = { inline_keyboard: [[{ text: '📖 Ler aqui', callback_data: 'ler:' + i.id }, { text: '🔗 Site original', url: i.url }]] };
   marcarEnviado(i);
   const foto = await fotoDe(i);
-  if (foto) { const r = await tg('sendPhoto', { chat_id: chat, photo: foto, caption: legenda, parse_mode: 'HTML' }); if (r.ok) return; }
-  await tg('sendMessage', { chat_id: chat, text: legenda, parse_mode: 'HTML', disable_web_page_preview: false });
+  if (foto) { const r = await tg('sendPhoto', { chat_id: chat, photo: foto, caption: legenda, parse_mode: 'HTML', reply_markup: botoes }); if (r.ok) return; }
+  await tg('sendMessage', { chat_id: chat, text: legenda, parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: botoes });
 }
 function marcarEnviado(i) { i.alertado = true; C.enviados = C.enviados || []; if (!C.enviados.includes(i.id)) C.enviados.push(i.id); C.enviados = C.enviados.slice(-800); }
 
@@ -258,6 +265,21 @@ async function buscarAgora(chat) {
   for (const i of novos) i.alertado = true;
 }
 
+async function lerAqui(chat, id) {
+  const i = S_.itens.find(x => x.id === id);
+  if (!i) { await enviar(chat, 'Essa matéria já saiu da memória (7 dias). Abra pelo link original.'); return; }
+  await enviar(chat, '📖 Abrindo a matéria aqui dentro… (uns 10 s)');
+  let ps = [];
+  try { const r = await U.baixar(i.url, { timeout: 12000 }); ps = U.extrairTexto(U.decodificar(r.buf, r.tipo)); } catch (e) { console.error('ler:', e.message); }
+  if (!ps.length) { await tg('sendMessage', { chat_id: chat, text: 'Esse site não deixou eu ler o texto. Use o botão “Site original”.', reply_markup: { inline_keyboard: [[{ text: '🔗 Site original', url: i.url }]] } }); return; }
+  let corpo = ps.join('\n\n').slice(0, 7000);
+  const tit = (i.tituloPt || i.titulo);
+  if (!ehPt(i)) { const partes = corpo.match(/[\s\S]{1,1800}(?:\s|$)/g) || []; const tr = await traduzirLote(partes.map(x => x.trim()).filter(Boolean)); corpo = tr.join('\n\n'); }
+  UL[chat] = tit + '. ' + corpo;
+  await enviar(chat, `📖 <b>${esc(tit)}</b>\n${quem(i)}\n\n${porque(i)}\n${esc(corpo)}\n\n<i>Texto extraído da página${!ehPt(i) ? ' e traduzido' : ''}; confira sempre na fonte.</i>`);
+  await tg('sendMessage', { chat_id: chat, text: 'Continuar:', reply_markup: { inline_keyboard: [[{ text: '🎧 Ouvir', callback_data: 'aud:inv' }, { text: '🔗 Site original', url: i.url }], ...MENU] } });
+}
+
 async function sinais(chat) {
   const l = S_.itens.filter(i => i.vm && i.t > agora() - 864e5).sort((a, b) => pontuacao(b) - pontuacao(a)).slice(0, 8); await titulosPt(l);
   await tg('sendMessage', { chat_id: chat, parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: teclado(), text: l.length ? '🔴 <b>Sinais das últimas 24 h</b>\n\n' + l.map(i => `<a href="${esc(i.url)}">${esc(i.tituloPt || i.titulo)}</a>${i.tituloPt ? ' 🌐' : ''}\n    ${quem(i)}${i.ter.length ? ' · ↳ ' + esc(i.ter.slice(0, 3).join(', ')) : ''}`).join('\n') : 'Nenhum sinal 🔴 nas últimas 24 h.' });
@@ -327,6 +349,7 @@ async function tratarBotao(q) {
   const chat = q.message.chat.id; const d = q.data || '';
   await tg('answerCallbackQuery', { callback_query_id: q.id });
   if (d.startsWith('ult:')) await ultimas(chat, Number(d.slice(4)) || 24, q.message.message_id);
+  else if (d.startsWith('ler:')) await lerAqui(chat, d.slice(4));
   else if (d === 'sin') await sinais(chat);
   else if (d === 'agora') await buscarAgora(chat);
   else if (d === 'aud') await resumoAudio(chat);
