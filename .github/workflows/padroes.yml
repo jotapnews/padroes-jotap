@@ -1,0 +1,41 @@
+name: padroes
+on:
+  schedule:
+    - cron: '7 * * * *'      # a cada hora: só lê os comandos do Telegram (rápido)
+    - cron: '30 */4 * * *'   # a cada 4 h: varredura completa + alertas (+ resumo do dia após 08h de Brasília)
+  workflow_dispatch:
+    inputs:
+      modo:
+        description: 'scan | comandos | resumo'
+        default: 'scan'
+permissions:
+  contents: write
+concurrency:
+  group: padroes
+  cancel-in-progress: false
+jobs:
+  rodar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+      - name: Testes
+        run: node --test tests/basico.test.js
+      - name: Rodar
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          MODO: ${{ github.event.inputs.modo || (github.event.schedule == '7 * * * *' && 'comandos' || 'scan') }}
+        run: node src/main.js "$MODO"
+      - name: Guardar estado
+        run: |
+          git config user.name "padroes-bot"
+          git config user.email "padroes-bot@users.noreply.github.com"
+          git add data/state.json
+          git diff --cached --quiet && exit 0
+          git commit -m "estado"
+          git pull --rebase -X theirs || true
+          git push
