@@ -9,13 +9,14 @@ on:
         default: 'scan'
 permissions:
   contents: write
+  actions: write
 concurrency:
   group: padroes-scan
   cancel-in-progress: false
 jobs:
   rodar:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -46,3 +47,10 @@ jobs:
           git commit -m "estado"
           git pull --rebase --autostash -X theirs || true
           git push
+      - name: Reagendar a si mesmo (não depende do cron do GitHub)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sleep 1500
+          gh workflow run padroes.yml -f modo=scan
