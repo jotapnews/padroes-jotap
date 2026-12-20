@@ -2,7 +2,7 @@ name: padroes
 on:
   schedule:
     - cron: '7 * * * *'      # a cada hora: só lê os comandos do Telegram (rápido)
-    - cron: '30 */4 * * *'   # a cada 4 h: varredura completa + alertas (+ resumo do dia após 08h de Brasília)
+    - cron: '30 */2 * * *'   # a cada 2 h: varredura completa + alertas (+ resumo do dia após 08h de Brasília)
   workflow_dispatch:
     inputs:
       modo:

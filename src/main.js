@@ -15,7 +15,7 @@ const CHAT = String(process.env.TELEGRAM_CHAT_ID || '');
 const GEMINI = process.env.GEMINI_API_KEY || '';
 const MODELO = process.env.GEMINI_MODEL || 'gemini-2.0-flash';
 const DIAS = 7;           // memória curta: só 7 dias (o painel do PC guarda tudo)
-const MAX_ALERTAS = 8;    // por varredura, para não inundar o grupo
+const MAX_ALERTAS = 12;   // por varredura, para não inundar o grupo
 
 const agora = () => Date.now();
 const lerJson = (f, d) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return d; } };
@@ -82,7 +82,7 @@ function ingerir(S, fonte, it) {
     if (inter >= 3 && inter / (A.size + B.size - inter) >= 0.7) { juntar(o, fonte); return null; }
   }
   const et = etiquetar([it.titulo, resumo]);
-  const novo = { id: vk, t, titulo: it.titulo, url: it.link, resumo, h: sh, i: fonte.i, fontes: [fonte.n], n: 1, tem: et.tem.slice(0, 3), ter: et.ter, vm: et.vm, gl: et.gl, forte: et.fortes, alertado: false };
+  const novo = { id: vk, t, titulo: it.titulo, url: it.link, img: (it.img && it.img.length < 300) ? it.img : '', resumo, h: sh, i: fonte.i, fontes: [fonte.n], n: 1, tem: et.tem.slice(0, 3), ter: et.ter, vm: et.vm, gl: et.gl, forte: et.fortes, alertado: false };
   Object.defineProperty(novo, '_s', { value: A, enumerable: false }); S.itens.push(novo); POR_H.set(sh, novo); return novo;
 }
 
@@ -107,15 +107,28 @@ const link = i => `<a href="${esc(i.url)}">${esc(i.titulo)}</a>`;
 const selo = i => (i.vm ? '🔴 ' : '') + (i.n > 1 ? `[${i.n} sites] ` : '');
 function nomeTemas(i) { return i.tem.map(id => porId[id] ? porId[id].pt : '').filter(Boolean).join(', '); }
 
+const espera = ms => new Promise(r => setTimeout(r, ms));
+const RUIM = /whatsapp|logo|icon|sprite|avatar|placeholder|pixel|\.svg|\.gif/i;
+async function fotoDe(i) {
+  if (i.img && !RUIM.test(i.img)) return i.img;
+  try { const r = await U.baixar(i.url, { timeout: 8000 }); const m = U.metaImg(U.decodificar(r.buf, r.tipo)); return /^https?:/i.test(m) && !RUIM.test(m) ? m : ''; } catch { return ''; }
+}
+async function cartao(chat, i) {
+  const legenda = `${selo(i)}<b>${esc(i.titulo)}</b>\n${i.resumo ? esc(i.resumo.slice(0, 220)) + '\n' : ''}${i.ter.length ? '↳ ' + esc(i.ter.slice(0, 4).join(', ')) + '\n' : ''}${nomeTemas(i) ? '🏷 ' + esc(nomeTemas(i)) + '\n' : ''}🔗 <a href="${esc(i.url)}">${esc(i.fontes[0])}</a>${i.n > 1 ? ` +${i.n - 1} sites` : ''}`.slice(0, 1000);
+  const foto = await fotoDe(i);
+  if (foto) { const r = await tg('sendPhoto', { chat_id: chat, photo: foto, caption: legenda, parse_mode: 'HTML' }); if (r.ok) return; }
+  await tg('sendMessage', { chat_id: chat, text: legenda, parse_mode: 'HTML', disable_web_page_preview: false });
+}
+
 async function alertas(S) {
   if (!CHAT) return;
-  const hoje = S.itens.filter(i => !i.alertado && i.vm && i.t > agora() - 864e5)
-    .sort((a, b) => (b.forte + b.n) - (a.forte + a.n)).slice(0, MAX_ALERTAS);
-  if (hoje.length) {
-    const linhas = hoje.map(i => `${selo(i)}${link(i)}${i.ter.length ? '\n   ↳ ' + esc(i.ter.slice(0, 4).join(', ')) : ''}${nomeTemas(i) ? '\n   🏷 ' + esc(nomeTemas(i)) : ''}`);
-    await enviar(CHAT, `🔴 <b>Novos sinais</b>\n<i>Parecido não é confirmado — confira a fonte.</i>\n\n` + linhas.join('\n\n'));
-  }
-  for (const i of S.itens) if (i.vm && i.t > agora() - 864e5) i.alertado = true;
+  const novos = S.itens.filter(i => !i.alertado && i.t > agora() - 864e5);
+  const sinais = novos.filter(i => i.vm).sort((a, b) => (b.forte + b.n) - (a.forte + a.n)).slice(0, 6);
+  const resto = novos.filter(i => !i.vm).sort((a, b) => (b.n * 2 + (b.img ? 1 : 0)) - (a.n * 2 + (a.img ? 1 : 0))).slice(0, MAX_ALERTAS - sinais.length);
+  const envio = [...sinais, ...resto];
+  if (envio.length) await enviar(CHAT, `🆕 <b>${novos.length} notícias novas</b> — destaques abaixo\n<i>Parecido não é confirmado — confira a fonte.</i>`);
+  for (const i of envio) { await cartao(CHAT, i); await espera(DRY ? 0 : 3500); }
+  for (const i of novos) i.alertado = true;
   // palavras vigiadas: no máximo 1 aviso por hora por palavra
   for (const p of S.vigiar) {
     const np = U.norm(p); if ((S.alertaPalavra[p] || 0) > agora() - 36e5) continue;
