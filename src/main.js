@@ -159,6 +159,7 @@ async function cartao(chat, i, n) {
   if (foto) { const r = await tg('sendPhoto', { chat_id: chat, photo: foto, caption: legenda, parse_mode: 'HTML', reply_markup: botoes }); if (r.ok) return; }
   await tg('sendMessage', { chat_id: chat, text: legenda, parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: botoes });
 }
+const jaEnviado = i => i.alertado || (C.enviados || []).includes(i.id);
 function marcarEnviado(i) { i.alertado = true; C.enviados = C.enviados || []; if (!C.enviados.includes(i.id)) C.enviados.push(i.id); C.enviados = C.enviados.slice(-800); }
 
 async function alertas(S) {
@@ -167,7 +168,15 @@ async function alertas(S) {
   const novos = S.itens.filter(i => !i.alertado && !jaEnv.has(i.id) && i.t > agora() - 864e5);
   const sinais = novos.filter(i => i.vm).sort((a, b) => (b.forte + b.n) - (a.forte + a.n)).slice(0, 6);
   const resto = novos.filter(i => !i.vm).sort((a, b) => (b.n * 2 + (b.img ? 1 : 0)) - (a.n * 2 + (a.img ? 1 : 0))).slice(0, MAX_ALERTAS - sinais.length);
-  const envio = [...sinais, ...resto];
+  S.alertH = S.alertH || [];
+  const escolhidos = [];
+  for (const i of [...sinais, ...resto]) {     // mesma história com títulos diferentes = 1 só aviso
+    const t = new Set(U.tokens(i.titulo));
+    const parecido = escolhidos.some(o => { const B = new Set(U.tokens(o.titulo)); let x = 0; for (const w of t) if (B.has(w)) x++; return U.hamming(i.h, o.h) <= 8 || x / (t.size + B.size - x) >= 0.45; }) || S.alertH.some(h => U.hamming(i.h, h) <= 6);
+    if (!parecido) escolhidos.push(i);
+  }
+  const envio = escolhidos.slice(0, MAX_ALERTAS);
+  for (const i of envio) S.alertH.push(i.h); S.alertH = S.alertH.slice(-400);
   if (envio.length) numerar(CHAT, envio);
   await enviar(CHAT, `🆕 <b>${novos.length} notícias novas</b> — ${envio.length} destaques abaixo\n<i>Parecido não é confirmado — confira a fonte. Toque em 🕵️ ou escreva “#2” para investigar.</i>`);
   let n = 0; for (const i of envio) { await cartao(CHAT, i, ++n); await espera(DRY ? 0 : 3500); }
@@ -300,14 +309,15 @@ async function renovarMenu(chat, extra, texto) {   // apaga o menu velho e abre 
 function numerar(chat, itens) { M.num[chat] = itens.map(i => i.id); }
 const hhmm = () => new Date(agora() - 3 * 36e5).toISOString().slice(11, 16) + ' (Brasília)';
 
-async function ultimas(chat, H, off = 0) {
-  const l = S_.itens.filter(i => i.t > agora() - H * 36e5).sort((a, b) => pontuacao(b) - pontuacao(a));
-  const lote = l.slice(off, off + LOTE);
-  if (!lote.length) { await enviar(chat, 'Nada novo nesse período.'); await renovarMenu(chat); return; }
+async function ultimas(chat, H) {
+  const todas = S_.itens.filter(i => i.t > agora() - H * 36e5);
+  const l = todas.filter(i => !jaEnviado(i)).sort((a, b) => pontuacao(b) - pontuacao(a));   // nunca repete o que já foi enviado
+  const lote = l.slice(0, LOTE);
+  if (!lote.length) { await enviar(chat, `Nas últimas ${H}h há ${todas.length} notícias, mas todas já foram enviadas aqui. Toque em 🔎 Buscar novas agora ou escolha um período maior.`); await renovarMenu(chat); return; }
   numerar(chat, lote);
-  await enviar(chat, `🆕 <b>Últimas ${H}h</b> — ${l.length} notícias (${l.filter(i => i.vm).length} 🔴) · ${off + 1} a ${off + lote.length} · ${hhmm()}\n<i>Toque em 🕵️ ou escreva “#2” para investigar.</i>`);
+  await enviar(chat, `🆕 <b>Últimas ${H}h</b> — ${l.length} ainda não enviadas (${l.filter(i => i.vm).length} 🔴) · ${hhmm()}\n<i>Toque em 🕵️ ou escreva “#2” para investigar.</i>`);
   let n = 0; for (const i of lote) { await cartao(chat, i, ++n); await espera(DRY ? 0 : 3000); }
-  await renovarMenu(chat, off + LOTE < l.length ? [{ text: `➕ Mais ${LOTE} (restam ${l.length - off - LOTE})`, callback_data: `ult:${H}:${off + LOTE}` }, { text: '🔄 Atualizar', callback_data: 'ult:' + H }] : [{ text: '🔄 Atualizar', callback_data: 'ult:' + H }]);
+  await renovarMenu(chat, l.length > LOTE ? [{ text: `➕ Mais ${Math.min(LOTE, l.length - LOTE)} (restam ${l.length - LOTE})`, callback_data: 'ult:' + H }] : null);
 }
 
 async function buscarAgora(chat) {
@@ -331,8 +341,8 @@ async function enviarLote(chat) {
 }
 
 async function sinais(chat) {
-  const l = S_.itens.filter(i => i.vm && i.t > agora() - 864e5).sort((a, b) => pontuacao(b) - pontuacao(a)).slice(0, LOTE); await titulosPt(l);
-  if (!l.length) { await enviar(chat, 'Nenhum sinal 🔴 nas últimas 24 h.'); await renovarMenu(chat); return; }
+  const l = S_.itens.filter(i => i.vm && i.t > agora() - 864e5 && !jaEnviado(i)).sort((a, b) => pontuacao(b) - pontuacao(a)).slice(0, LOTE); await titulosPt(l);
+  if (!l.length) { await enviar(chat, 'Nenhum sinal 🔴 novo: os das últimas 24 h já foram enviados.'); await renovarMenu(chat); return; }
   numerar(chat, l); await enviar(chat, '🔴 <b>Sinais das últimas 24 h</b> — com o porquê:');
   let n = 0; for (const i of l) { await cartao(chat, i, ++n); await espera(DRY ? 0 : 2500); }
   await renovarMenu(chat);
@@ -409,7 +419,7 @@ async function tratarTexto(chat, texto) {
 async function tratarBotao(q) {
   const chat = q.message.chat.id; const d = q.data || '';
   await tg('answerCallbackQuery', { callback_query_id: q.id });
-  if (d.startsWith('ult:')) { const [, h, o] = d.split(':'); await ultimas(chat, Number(h) || 24, Number(o) || 0); }
+  if (d.startsWith('ult:')) { const [, h] = d.split(':'); await ultimas(chat, Number(h) || 24); }
   else if (d.startsWith('inv:')) await investigarItem(chat, d.slice(4));
   else if (d.startsWith('ler:')) await lerAqui(chat, d.slice(4));
   else if (d === 'mais') await enviarLote(chat);

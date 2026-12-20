@@ -45,8 +45,8 @@ jobs:
           git add data/state.json data/menu.json
           git diff --cached --quiet && exit 0
           git commit -m "estado"
-          git pull --rebase --autostash -X theirs || true
-          git push
+          for i in 1 2 3 4; do git pull --rebase --autostash -X theirs && git push && exit 0; sleep $((i*5)); done
+          echo 'push falhou 4x' && exit 1
       - name: Reagendar a si mesmo (não depende do cron do GitHub)
         if: always()
         env:
