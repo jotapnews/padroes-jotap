@@ -7,6 +7,7 @@ const path = require('path');
 const U = require('./util');
 const { etiquetar, porId } = require('./temas');
 const B = require('./busca');
+const F = require('./feeds');
 
 const DIR = path.join(__dirname, '..', 'data');
 const ESTADO = path.join(DIR, 'state.json');
@@ -26,7 +27,9 @@ const esc = s => String(s || '').replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&
 // ---------------- estado ----------------
 function carregar() {
   const s = lerJson(ESTADO, {});
-  return Object.assign({ itens: [], vistos: {}, offset: 0, vigiar: [], alertaPalavra: {}, resumoDia: '', falhas: {}, ultimaVarredura: 0 }, s);
+  const S = Object.assign({ itens: [], vistos: {}, offset: 0, vigiar: [], alertaPalavra: {}, resumoDia: '', falhas: {}, ultimaVarredura: 0 }, s);
+  S.itens = S.itens.filter(F.aceita);   // site desligado ou palavra bloqueada sai também do que já estava guardado
+  return S;
 }
 function salvar(S) {
   const corte = agora() - DIAS * 864e5;
@@ -47,7 +50,7 @@ const FILA_F = path.join(DIR, 'fila.json');
 const FILA = {};   // chat -> itens achados e ainda não enviados (sobrevive entre as rodadas do GitHub)
 function carregarFila(S) {
   const j = lerJson(FILA_F, {}); const corte = agora() - 3 * 864e5;
-  for (const [chat, l] of Object.entries(j)) { FILA[chat] = (l || []).filter(i => i.t > corte); }
+  for (const [chat, l] of Object.entries(j)) { FILA[chat] = (l || []).filter(i => i.t > corte && F.aceita(i)); }
   if (S) for (const l of Object.values(FILA)) for (const i of l) { if (!S.itens.some(x => x.id === i.id)) { Object.defineProperty(i, '_s', { value: new Set(U.tokens(i.titulo)), enumerable: false, writable: true }); S.itens.push(i); } S.vistos[i.id] = i.t; }
 }
 function salvarFila() { if (DRY) return; fs.mkdirSync(DIR, { recursive: true }); const o = {}; for (const [c, l] of Object.entries(FILA)) if (l.length) o[c] = l; fs.writeFileSync(FILA_F, JSON.stringify(o)); }
@@ -83,6 +86,14 @@ async function lerFonte(f) {
 const POR_H = new Map();
 function juntar(o, fonte) { if (!o.fontes.includes(fonte.n)) { o.fontes.push(fonte.n); o.n = o.fontes.length; } }
 function ingerir(S, fonte, it) {
+  let s = F.siteDe({ url: fonte.u, s: fonte.s });
+  if (fonte.gn) {   // busca por cidade: o site de verdade vem na etiqueta <source>; só vale se a cidade está no título
+    if (it.fonteNome) it = Object.assign({}, it, { titulo: it.titulo.replace(/\s+[-–]\s+[^-–]+$/, '') });
+    if (fonte.m && !new RegExp(fonte.m).test(U.norm(it.titulo))) return null;
+    if (/previs[aã]o do tempo hoje/i.test(it.titulo)) return null;
+    s = F.host(it.fonteUrl) || s; fonte = Object.assign({}, fonte, { n: it.fonteNome || fonte.n });
+  }
+  if (!F.aceita({ s, gn: fonte.gn, titulo: it.titulo })) return null;
   const t = it.data ? Date.parse(it.data) : agora();
   if (t < agora() - 3 * 864e5) return null;                       // só últimos 3 dias
   if (U.PROMO_TITULO.test(it.titulo)) return null;                 // sem venda/inscrição/cupom
@@ -102,12 +113,13 @@ function ingerir(S, fonte, it) {
     if (inter >= 3 && inter / (A.size + B.size - inter) >= 0.7) { juntar(o, fonte); return null; }
   }
   const et = etiquetar([it.titulo, resumo]);
-  const novo = { id: vk, t, titulo: it.titulo, url: it.link, img: (it.img && it.img.length < 300) ? it.img : '', resumo, h: sh, i: fonte.i, fontes: [fonte.n], n: 1, tem: et.tem.slice(0, 3), ter: et.ter, vm: et.vm, gl: et.gl, forte: et.fortes, alertado: false };
+  const novo = { id: vk, t, titulo: it.titulo, url: it.link, img: (it.img && it.img.length < 300) ? it.img : '', resumo, h: sh, i: fonte.i, fontes: [fonte.n], n: 1, tem: et.tem.slice(0, 3), ter: et.ter, vm: et.vm, gl: et.gl, forte: et.fortes, alertado: false, s };
+  if (fonte.gn) novo.gn = 1; if (fonte.g === 'regiao') novo.reg = 1;
   Object.defineProperty(novo, '_s', { value: A, enumerable: false }); S.itens.push(novo); POR_H.set(sh, novo); return novo;
 }
 
 async function varrer(S) {
-  const fontes = lerJson(path.join(DIR, 'fontes.json'), []);
+  const fontes = F.ativas();
   for (const o of S.itens) POR_H.set(o.h, o);
   let ok = 0, falhou = 0, novos = 0; const fila = fontes.slice(); const falhas = {};
   const trab = async () => {
@@ -124,7 +136,7 @@ async function varrer(S) {
 
 // ---------------- alertas ----------------
 const link = i => `<a href="${esc(i.url)}">${esc(i.titulo)}</a>`;
-const selo = i => (i.vm ? '🔴 ' : '') + (i.n > 1 ? `[${i.n} sites] ` : '');
+const selo = i => (i.vm ? '🔴 ' : '') + (i.reg ? '📍 ' : '') + (i.n > 1 ? `[${i.n} sites] ` : '');
 function nomeTemas(i) { return i.tem.map(id => porId[id] ? porId[id].pt : '').filter(Boolean).join(', '); }
 
 const LOTE = 50;   // matérias por lote (o ciclo manda lote após lote sozinho até a fila acabar)
@@ -132,6 +144,7 @@ const espera = ms => new Promise(r => setTimeout(r, ms));
 const RUIM = /whatsapp|logo|icon|sprite|avatar|placeholder|pixel|\.svg|\.gif/i;
 async function fotoDe(i) {
   if (i.img && !RUIM.test(i.img)) return i.img;
+  if (i.gn) return '';   // link da busca do Google: a página só redireciona, não tem foto da matéria
   try { const r = await U.baixar(i.url, { timeout: 8000 }); const m = U.metaImg(U.decodificar(r.buf, r.tipo)); return /^https?:/i.test(m) && !RUIM.test(m) ? m : ''; } catch { return ''; }
 }
 // destaque "bater o olho": termos conspiracionais = 🔴 + negrito; siglas, números e dinheiro = negrito (Telegram não tem texto colorido)
@@ -180,8 +193,8 @@ function porque(i) {
 async function cartao(chat, i, n) {
   if (!ehPt(i) && !i.tituloPt) await titulosPt([i]);
   const tit = i.tituloPt || i.titulo;
-  const legenda = `${n ? '<b>#' + n + '</b> ' : ''}${i.vm ? '🔴 ' : ''}${i.n > 1 ? `[${i.n} sites] ` : ''}${negrito(tit, i.ter)}${i.tituloPt ? ' 🌐' : ''}\n${i.tituloPt ? '<i>' + esc(i.titulo.slice(0, 120)) + '</i>\n' : ''}${porque(i)}${(i.res || i.resumo) ? negrito(i.res || fraseCompleta(i.resumo, 240), i.ter) + '\n' : ''}${nomeTemas(i) && !i.vm ? '🏷 ' + esc(nomeTemas(i)) + '\n' : ''}${quem(i)}`.slice(0, 1000);
-  const botoes = { inline_keyboard: [[{ text: '📖 Ler aqui', callback_data: 'ler:' + i.id }, { text: '🕵️ Investigar', callback_data: 'inv:' + i.id }], [{ text: '🔗 Site original', url: i.url }]] };
+  const legenda = `${n ? '<b>#' + n + '</b> ' : ''}${i.vm ? '🔴 ' : ''}${i.reg ? '📍 ' : ''}${i.n > 1 ? `[${i.n} sites] ` : ''}${negrito(tit, i.ter)}${i.tituloPt ? ' 🌐' : ''}\n${i.tituloPt ? '<i>' + esc(i.titulo.slice(0, 120)) + '</i>\n' : ''}${porque(i)}${(i.res || i.resumo) ? negrito(i.res || fraseCompleta(i.resumo, 240), i.ter) + '\n' : ''}${nomeTemas(i) && !i.vm ? '🏷 ' + esc(nomeTemas(i)) + '\n' : ''}${quem(i)}`.slice(0, 1000);
+  const botoes = { inline_keyboard: [[...(i.gn ? [] : [{ text: '📖 Ler aqui', callback_data: 'ler:' + i.id }]), { text: '🕵️ Investigar', callback_data: 'inv:' + i.id }], [{ text: '🔗 Site original', url: i.url }, { text: '🚫 Tirar este site', callback_data: 'fx:' + i.id + ':' + F.kid(F.siteDe(i)) }]] };
   marcarEnviado(i);
   const foto = await fotoDe(i);
   if (foto) { const r = await tg('sendPhoto', { chat_id: chat, photo: foto, caption: legenda, parse_mode: 'HTML', reply_markup: botoes }); if (r.ok) return; }
@@ -195,7 +208,7 @@ async function alertas(S) {
   const jaEnv = new Set([...(C.enviados || []), ...idsNaFila()]);
   const novos = S.itens.filter(i => !i.alertado && !jaEnv.has(i.id) && i.t > agora() - 864e5);
   const sinais = novos.filter(i => i.vm).sort((a, b) => (b.forte + b.n) - (a.forte + a.n)).slice(0, 6);
-  const resto = novos.filter(i => !i.vm).sort((a, b) => (b.n * 2 + (b.img ? 1 : 0)) - (a.n * 2 + (a.img ? 1 : 0))).slice(0, MAX_ALERTAS - sinais.length);
+  const resto = novos.filter(i => !i.vm).sort((a, b) => (b.n * 2 + (b.reg ? 4 : 0) + (b.img ? 1 : 0)) - (a.n * 2 + (a.reg ? 4 : 0) + (a.img ? 1 : 0))).slice(0, MAX_ALERTAS - sinais.length);
   S.alertH = S.alertH || [];
   const escolhidos = [];
   for (const i of [...sinais, ...resto]) {     // mesma história com títulos diferentes = 1 só aviso
@@ -325,10 +338,11 @@ async function enviarAudio(chat, texto, legenda) {
 const MENU = [
   [{ text: '🆕 1h', callback_data: 'ult:1' }, { text: '3h', callback_data: 'ult:3' }, { text: '6h', callback_data: 'ult:6' }, { text: '24h', callback_data: 'ult:24' }],
   [{ text: '🔴 Sinais', callback_data: 'sin' }, { text: '🔎 Buscar novas agora', callback_data: 'agora' }],
-  [{ text: '🎧 Áudio do resumo', callback_data: 'aud' }, { text: '🕵️ Investigar', callback_data: 'inv' }]
+  [{ text: '🎧 Áudio do resumo', callback_data: 'aud' }, { text: '🕵️ Investigar', callback_data: 'inv' }],
+  [{ text: '⚙️ Meus sites (ligar / desligar)', callback_data: 'fm:novo' }]
 ];
 const teclado = extra => ({ inline_keyboard: [...(extra ? [extra] : []), ...MENU] });
-const pontuacao = i => (i.vm ? 3 : 0) + i.n * 2 + i.forte + (i.img ? 0.5 : 0);
+const pontuacao = i => (i.vm ? 3 : 0) + (i.reg ? 4 : 0) + i.n * 2 + i.forte + (i.img ? 0.5 : 0);
 async function renovarMenu(chat, extra, texto) {   // apaga o menu velho e abre um novo no fim (economiza mensagens)
   const velho = M.menu[chat]; if (velho && !DRY) await tg('deleteMessage', { chat_id: chat, message_id: velho });
   const r = await tg('sendMessage', { chat_id: chat, text: texto || '📋 O que mais?', reply_markup: teclado(extra) });
@@ -350,7 +364,7 @@ async function ultimas(chat, H) {
 
 async function buscarAgora(chat, auto) {
   if (!auto) await enviar(chat, '🔎 Lendo todas as fontes agora… (cerca de 1 minuto)');
-  const fontes = lerJson(path.join(DIR, 'fontes.json'), []);
+  const fontes = F.ativas();
   const novos = []; const fila = fontes.slice();
   await Promise.all(Array.from({ length: 20 }, async () => { for (let f; (f = fila.pop());) { try { for (const it of (await lerFonte(f)).slice(0, 20)) { const n = ingerir(S_, f, it); if (n) novos.push(n); } } catch {} } }));
   FILA[chat] = (FILA[chat] || []).filter(i => !jaEnviado(i)).concat(novos).sort((a, b) => pontuacao(b) - pontuacao(a)); salvarFila();
@@ -376,6 +390,8 @@ async function enviarLote(chat, limite) {
   let n = 0, feitos = 0;
   for (let k = 0; k < lote.length; k++) {
     if (limite && agora() > limite) { FILA[chat].unshift(...lote.slice(k)); break; }
+    await escutar(true);   // botões de sites respondem na hora, mesmo no meio do ciclo
+    if (!F.aceita(lote[k])) continue;
     try { await cartao(chat, lote[k], ++n); feitos++; } catch (e) { console.error('cartão falhou (segue o ciclo):', e.message); }
     salvarCmd(); await espera(DRY ? 0 : 3000);
   }
@@ -391,6 +407,21 @@ async function passoCiclo(limite) {
     cy.ativo = false; cy.fim = agora(); salvarCmd();
     await renovarMenu(chat, null, `✅ <b>Ciclo #${cy.n} concluído</b> — ${cy.enviadas} matérias enviadas.\nAviso aqui quando começar o <b>novo ciclo</b> (leio as fontes sozinho a cada ~30 min).`);
   }
+}
+
+async function lerAqui(chat, id) {
+  const i = S_.itens.find(x => x.id === id);
+  if (!i) { await enviar(chat, 'Essa matéria já saiu da memória (7 dias). Abra pelo link original.'); return; }
+  await enviar(chat, '📖 Abrindo a matéria aqui dentro… (uns 10 s)');
+  let ps = [];
+  try { const r = await U.baixar(i.url, { timeout: 12000 }); ps = U.extrairTexto(U.decodificar(r.buf, r.tipo)); } catch (e) { console.error('ler:', e.message); }
+  if (!ps.length) { await tg('sendMessage', { chat_id: chat, text: 'Esse site não deixou eu ler o texto. Use o botão “Site original”.', reply_markup: { inline_keyboard: [[{ text: '🔗 Site original', url: i.url }]] } }); await renovarMenu(chat); return; }
+  let corpo = ps.join('\n\n').slice(0, 7000);
+  const tit = (i.tituloPt || i.titulo);
+  if (!ehPt(i)) { const partes = corpo.match(/[\s\S]{1,1800}(?:\s|$)/g) || []; const tr = await traduzirLote(partes.map(x => x.trim()).filter(Boolean)); corpo = tr.join('\n\n'); }
+  UL[chat] = tit + '. ' + corpo;
+  await enviar(chat, `📖 <b>${esc(tit)}</b>\n${quem(i)}\n\n${porque(i)}\n${negrito(corpo, i.ter)}\n\n<i>Texto extraído da página${!ehPt(i) ? ' e traduzido' : ''}; confira sempre na fonte.</i>`);
+  await renovarMenu(chat, [{ text: '🎧 Ouvir', callback_data: 'aud:inv' }, { text: '🕵️ Investigar esta', callback_data: 'inv:' + i.id }], 'Continuar:');
 }
 
 async function sinais(chat) {
@@ -485,6 +516,42 @@ async function tratarVoz(chat, m) {
   catch (e) { console.error('voz:', e.message); await enviar(chat, '🎙 Não consegui processar o áudio: ' + esc(e.message)); }
 }
 
+// ---------------- meus sites: ligar, desligar, tirar, adicionar ----------------
+let SUJO = 0;
+function mudouSites() {   // vale na hora: grava, tira da fila e da memória o que não é mais aceito
+  if (!DRY) F.salvar(); SUJO = SUJO || agora();
+  S_.itens = S_.itens.filter(F.aceita); for (const c of Object.keys(FILA)) FILA[c] = FILA[c].filter(F.aceita); salvarFila();
+}
+function subirSites() {   // sobe a escolha logo para a varredura (outro job) já respeitar; se falhar, o passo final do workflow grava
+  if (!SUJO || DRY || !process.env.GITHUB_ACTIONS || agora() - SUJO < 15000) return; SUJO = 0;
+  const g = (...a) => spawnSync('git', ['-c', 'user.name=padroes-bot', '-c', 'user.email=padroes-bot@users.noreply.github.com', ...a], { encoding: 'utf8', timeout: 60000 });
+  g('add', 'data/feeds.json'); if (g('commit', '-m', 'sites', '--', 'data/feeds.json').status) return;
+  g('pull', '--rebase', '--autostash', '-q', '-X', 'theirs'); const r = g('push', '-q'); if (r.status) console.error('sites: push falhou, fica para o fim do job');
+}
+async function tela(chat, t, msg) {
+  const c = Object.assign({ chat_id: chat, parse_mode: 'HTML', disable_web_page_preview: true }, t);
+  if (msg) await tg('editMessageText', Object.assign(c, { message_id: msg })); else await tg('sendMessage', c);
+}
+async function botaoSites(chat, d, msg) {
+  const [a, x, y, z] = d.split(':');
+  if (a === 'fm') return tela(chat, F.telaInicio(), x === 'novo' ? null : msg);
+  if (a === 'fg') return tela(chat, F.telaGrupo(x, Number(y)), msg);
+  if (a === 'fp') return tela(chat, F.telaPalavras(), msg);
+  if (a === 'fd') { F.soltarPalavra(x); mudouSites(); return tela(chat, F.telaPalavras(), msg); }
+  if (a === 'fa') { F.mudarGrupo(x, y === '1'); mudouSites(); return tela(chat, F.telaGrupo(x, 0), msg); }
+  if (a === 'ft') {
+    const s = F.porKid(x); if (!s) return; F.mudar(s.s, !s.on, s.n); mudouSites();
+    return tela(chat, y === '-' ? F.telaBusca(s.n) : F.telaGrupo(y, Number(z)), msg);
+  }
+  if (a === 'fu') { const s = F.porKid(x); if (!s) return; F.mudar(s.s, true, s.n); mudouSites(); return tela(chat, { text: `✅ <b>${esc(s.n)}</b> voltou a mandar notícias.` }, msg); }
+  if (a === 'fx') {
+    const i = S_.itens.find(k => k.id === x) || Object.values(FILA).flat().find(k => k.id === x); const s = i ? F.siteDe(i) : ((F.porKid(y) || {}).s);
+    if (!s) return enviar(chat, 'Essa matéria já saiu da memória. Escreva <code>/sites nome</code> para achar o site e desligar.');
+    const nome = i && i.gn ? i.fontes[0] : F.nomeDe(s); F.mudar(s, false, nome); mudouSites();
+    return tela(chat, { text: `🚫 <b>${esc(nome)}</b> não manda mais notícias.`, reply_markup: { inline_keyboard: [[{ text: '↩️ Desfazer', callback_data: 'fu:' + F.kid(s) }, { text: '⚙️ Meus sites', callback_data: 'fm:novo' }]] } });
+  }
+}
+
 // ---------------- comandos e botões do Telegram ----------------
 const UL = {}; let ESPERA = null; let S_ = null;
 async function tratarTexto(chat, texto) {
@@ -495,6 +562,13 @@ async function tratarTexto(chat, texto) {
   else if (cmd === '/menu') await renovarMenu(chat, null, '📋 Escolha:');
   else if (cmd === '/investigar') { if (arg) await investigar(chat, arg); else { ESPERA = chat; await enviar(chat, '🕵️ Qual tema investigar? Escreva a palavra na próxima mensagem.'); } }
   else if (cmd === '/audio') await resumoAudio(chat);
+  else if (cmd === '/sites' || cmd === '/feeds') await tela(chat, arg ? F.telaBusca(arg) : F.telaInicio());
+  else if (cmd === '/bloquear') { if (!arg) await tela(chat, F.telaPalavras()); else if (F.bloquearPalavra(arg)) { mudouSites(); await enviar(chat, `🔇 Notícia com “${esc(arg)}” no título não chega mais.`); } }
+  else if (cmd === '/adicionar') {
+    if (!arg) { await enviar(chat, 'Use: /adicionar site.com.br'); return; }
+    const r = await F.adicionar(arg, lerFonte); if (r.ok) mudouSites();
+    await enviar(chat, r.ok ? `✅ <b>${esc(r.nome)}</b> entrou nos seus sites.` : 'Esse site não tem uma lista de notícias (RSS) que eu consiga ler, então não entrou.');
+  }
   else if (cmd === '/p' || cmd === '/pergunta') { if (arg) await perguntar(chat, arg, false); else await enviar(chat, 'Escreva a pergunta depois do comando, ou mande um áudio. Ex.: /p quantas aeronaves existem registradas no Brasil?'); }
   else if (cmd === '/busca') {
     if (!arg) { await enviar(chat, 'Use: /busca palavra'); return; }
@@ -506,13 +580,14 @@ async function tratarTexto(chat, texto) {
   else if (cmd === '/lista') await enviar(chat, `🔔 Vigiando: ${esc(C.vigiar.join(', ') || 'nada ainda')}`);
   else if (cmd === '/resumo') await resumoDoDia(S_, true);
   else if (cmd === '/status') await enviar(chat, `✅ ${S_.itens.length} notícias guardadas (${DIAS} dias)\nÚltima varredura: ${S_.ultimaVarredura ? new Date(S_.ultimaVarredura).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : 'nunca'}\nIA: ${KEYED ? 'com chave grátis' : 'só as públicas (limitadas)'}${IA_ULTIMA ? ' · última: ' + IA_ULTIMA : ''}\nProvedores: ${PROV.map(p => (process.env[p.k] ? '✅' : (p.pub !== undefined ? '🌐' : '—')) + p.n).join(' ')}\nÁudio: edge-tts · Tradução: ${KEYED ? 'IA' : 'Google grátis'}`);
-  else if (cmd === '/ajuda' || cmd === '/start') await renovarMenu(chat, null, '<b>Painel de botões</b> — toque abaixo. Escreva “#2” para investigar a matéria 2 da última lista.\n\n🎙 <b>Mande um ÁUDIO ou escreva uma pergunta</b> (termina com ?) — eu pesquiso na web e respondo com as fontes; pode continuar a conversa.\n\nTambém: /p pergunta · /investigar tema · /busca palavra · /vigiar palavra · /parar palavra · /audio · /resumo · /status\n\n<i>FATO, SINAL e HIPÓTESE sempre separados; parecido não é confirmado.</i>');
+  else if (cmd === '/ajuda' || cmd === '/start') await renovarMenu(chat, null, '<b>Painel de botões</b> — toque abaixo. Escreva “#2” para investigar a matéria 2 da última lista.\n\n🎙 <b>Mande um ÁUDIO ou escreva uma pergunta</b> (termina com ?) — eu pesquiso na web e respondo com as fontes; pode continuar a conversa.\n\nTambém: /p pergunta · /investigar tema · /busca palavra · /vigiar palavra · /parar palavra · /audio · /resumo · /status\n⚙️ Sites: /sites · /adicionar site.com.br · /bloquear palavra\n\n<i>FATO, SINAL e HIPÓTESE sempre separados; parecido não é confirmado.</i>');
   else if (!cmd.startsWith('/') && ESPERA === chat) { ESPERA = null; await investigar(chat, texto.trim()); }
   else if (!cmd.startsWith('/') && ehPergunta(chat, texto)) await perguntar(chat, texto.trim(), false);
 }
 async function tratarBotao(q) {
   const chat = q.message.chat.id; const d = q.data || '';
   await tg('answerCallbackQuery', { callback_query_id: q.id });
+  if (/^f[a-z](:|$)/.test(d)) { await botaoSites(chat, d, q.message.message_id); return; }
   if (d.startsWith('ult:')) { const [, h] = d.split(':'); await ultimas(chat, Number(h) || 24); }
   else if (d.startsWith('inv:')) await investigarItem(chat, d.slice(4));
   else if (d.startsWith('ler:')) await lerAqui(chat, d.slice(4));
@@ -524,21 +599,29 @@ async function tratarBotao(q) {
   else if (d === 'aud:inv') { if (UL[chat]) await enviarAudio(chat, UL[chat], '🎧 Investigação'); else await enviar(chat, 'Faça uma investigação primeiro.'); }
   else if (d === 'inv') { ESPERA = chat; await enviar(chat, '🕵️ Qual tema investigar? Escreva a palavra na próxima mensagem (ex.: maçonaria, Drex, OMS).'); }
 }
+const ESPERANDO = [];   // pedidos demorados que chegaram no meio de um lote: atendidos assim que ele termina
+const ehDeSites = u => u.callback_query ? /^f[a-z](:|$)/.test(u.callback_query.data || '') : /^\/(sites|feeds|bloquear)\b/i.test((u.message && u.message.text) || '');
+async function atender(u) {
+  try {
+    if (u.callback_query) { if (u.callback_query.message && (!CHAT || String(u.callback_query.message.chat.id) === CHAT)) await tratarBotao(u.callback_query); }
+    else if (u.message && (u.message.voice || u.message.audio || u.message.video_note) && (!CHAT || String(u.message.chat.id) === CHAT)) await tratarVoz(u.message.chat.id, u.message);
+    else if (u.message && u.message.text && (!CHAT || String(u.message.chat.id) === CHAT)) await tratarTexto(u.message.chat.id, u.message.text);
+  } catch (e) { console.error('erro no comando:', e.message); }
+}
+async function escutar(soSites, timeout = 0) {
+  if (!soSites) while (ESPERANDO.length) await atender(ESPERANDO.shift());
+  const r = await tg('getUpdates', { offset: C.offset, timeout, allowed_updates: ['message', 'callback_query'] });
+  for (const u of r.result || []) { C.offset = u.update_id + 1; if (soSites && !ehDeSites(u)) ESPERANDO.push(u); else await atender(u); }
+  if (soSites) subirSites();
+}
 async function comandos(S) {
   S_ = S; carregarMenu(); carregarFila(S_); const minutos = Number(process.env.LOOP_MIN || 0); const fim = agora() + minutos * 6e4; let ultPull = agora();
   const limiteEnvio = minutos ? fim + 2 * 6e4 : agora() + 10 * 6e4;   // folga p/ terminar o cartão em curso antes do job morrer
   if (C.ciclo && C.ciclo.ativo && !(FILA[C.ciclo.chat] || []).length) { C.ciclo.ativo = false; }   // ciclo órfão (fila já vazia)
   do {
     const ciclando = C.ciclo && C.ciclo.ativo;
-    const r = await tg('getUpdates', { offset: C.offset, timeout: minutos && !DRY && !ciclando ? 25 : 0, allowed_updates: ['message', 'callback_query'] });
-    for (const u of r.result || []) {
-      C.offset = u.update_id + 1;
-      try {
-        if (u.callback_query) { if (!CHAT || String(u.callback_query.message.chat.id) === CHAT) await tratarBotao(u.callback_query); }
-        else if (u.message && (u.message.voice || u.message.audio || u.message.video_note) && (!CHAT || String(u.message.chat.id) === CHAT)) await tratarVoz(u.message.chat.id, u.message);
-        else if (u.message && u.message.text && (!CHAT || String(u.message.chat.id) === CHAT)) await tratarTexto(u.message.chat.id, u.message.text);
-      } catch (e) { console.error('erro no comando:', e.message); }
-    }
+    await escutar(false, minutos && !DRY && !ciclando && !ESPERANDO.length ? 25 : 0);
+    subirSites();
     salvarCmd();
     try {
       if (C.ciclo && C.ciclo.ativo) await passoCiclo(limiteEnvio);   // continua sozinho: lote após lote até a fila zerar
@@ -546,12 +629,13 @@ async function comandos(S) {
     } catch (e) { console.error('ciclo:', e.message); }
     if (minutos && !DRY && agora() - ultPull > 5 * 6e4) { ultPull = agora(); spawnSync('git', ['pull', '--rebase', '--autostash', '-q', '-X', 'theirs']); S_ = Object.assign(S_, carregar()); }
   } while (minutos && !DRY && agora() < fim);
+  while (ESPERANDO.length) await atender(ESPERANDO.shift());
 }
 
 // ---------------- principal ----------------
 (async () => {
   const modo = process.argv[2] || 'scan';
-  const S = carregar(); carregarCmd(S); carregarMenu(); carregarFila(modo === 'scan' ? null : null);
+  F.carregar(); const S = carregar(); carregarCmd(S); carregarMenu(); carregarFila(modo === 'scan' ? null : null);
   if (modo === 'scan') { await varrer(S); await alertas(S); if (new Date().getUTCHours() >= 11) await resumoDoDia(S, false); }
   else if (modo === 'comandos') { await comandos(S); salvarCmd(); return; }
   else if (modo === 'resumo') await resumoDoDia(S, true);

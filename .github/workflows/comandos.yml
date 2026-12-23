@@ -37,7 +37,7 @@ jobs:
         run: |
           git config user.name "padroes-bot"
           git config user.email "padroes-bot@users.noreply.github.com"
-          git add data/cmd.json data/menu.json data/fila.json
+          git add data/cmd.json data/menu.json data/fila.json data/feeds.json
           git diff --cached --quiet && exit 0
           git commit -m "cmd"
           for i in 1 2 3 4; do git pull --rebase --autostash -X theirs && git push && exit 0; sleep $((i*5)); done
