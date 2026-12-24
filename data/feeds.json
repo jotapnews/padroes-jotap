@@ -1,7 +1,11 @@
 {
- "lig": {},
+ "lig": {
+  "ceviu.com.br": 0
+ },
  "add": [],
- "nomes": {},
+ "nomes": {
+  "ceviu.com.br": "CEVIU News"
+ },
  "pal": [
   "anime",
   "animes",
